@@ -46,8 +46,8 @@ rmerge -S "search"
 # 模拟完整 @world 更新并展示 USE 变化
 rmerge -pvuDN @world
 
-# 交互确认安装并同时生成 GLEP 78 GPKG 二进制包
-rmerge -avb sys-apps/ripgrep
+# 交互确认安装（并发构建、多线程分段下载并生成 GLEP 78 GPKG 二进制包）
+rmerge -avb -j4 -l8 --fetch-jobs 4 --download-threads 4 sys-apps/ripgrep
 
 # 预览或清理孤立依赖
 rmerge -pc
@@ -56,8 +56,8 @@ rmerge -ac
 # 卸载软件包
 rmerge -C app-misc/example
 
-# 同步仓库并重建元数据缓存
-rmerge --sync
+# 并行同步仓库并重建元数据缓存
+rmerge --sync --fetch-jobs 4 --sync-timeout 300
 rmerge cache
 
 # 指定语言或目标根目录

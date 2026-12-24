@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -546,7 +547,10 @@ done
     let p = format!("{pkg}-{pv}");
     let pf = format!("{pkg}-{pvr}");
 
-    let output = std::process::Command::new("/bin/bash")
+    let mut out_file = tempfile::tempfile().ok()?;
+    let stdout_fd = out_file.try_clone().ok()?;
+
+    let mut child = std::process::Command::new("/bin/bash")
         .args(["-c", META_EVAL_SCRIPT, "_", &ebuild_path.to_string_lossy()])
         .env("CATEGORY", cat)
         .env("PN", pkg)
@@ -556,12 +560,39 @@ done
         .env("P", &p)
         .env("PF", &pf)
         .env("RMERGE_ECLASS_DIRS", eclass_path)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(stdout_fd))
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    if !exited_ok {
         return None;
     }
-    Md5Cache::parse(&output.stdout).ok()
+    out_file.seek(SeekFrom::Start(0)).ok()?;
+    let mut out_bytes = Vec::with_capacity(4096);
+    out_file.read_to_end(&mut out_bytes).ok()?;
+    Md5Cache::parse(&out_bytes).ok()
 }
 
 fn parse_ebuild_header_fallback(path: &Path) -> Md5Cache {

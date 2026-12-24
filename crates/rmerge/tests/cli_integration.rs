@@ -161,3 +161,93 @@ src_install() {
         ""
     );
 }
+
+#[test]
+fn cli_parallel_dag_build_j4_and_sync_exit_cleanly() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("var/db/repos/dag");
+
+    write_file(
+        &root.join("etc/portage/repos.conf/dag.conf"),
+        &format!(
+            "[DEFAULT]\nmain-repo = dag\n\n[dag]\nlocation = {}\n",
+            repo.display()
+        ),
+    );
+    write_file(
+        &root.join("etc/portage/make.conf"),
+        &format!(
+            "ACCEPT_KEYWORDS=\"amd64\"\nUSE=\"\"\nPORTAGE_TMPDIR=\"{}\"\nDISTDIR=\"{}\"\nPKGDIR=\"{}\"\n",
+            root.join("var/tmp").display(),
+            root.join("var/cache/distfiles").display(),
+            root.join("var/cache/binpkgs").display(),
+        ),
+    );
+
+    // Build a diamond DAG: base -> (left, right) -> top
+    let pkgs = [
+        ("dev-libs/base-1.0", "", "base"),
+        ("dev-libs/left-1.0", "dev-libs/base", "left"),
+        ("dev-libs/right-1.0", "dev-libs/base", "right"),
+        ("app-misc/top-1.0", "dev-libs/left dev-libs/right", "top"),
+    ];
+
+    for (cpv, rdep, short) in pkgs {
+        let (cat, pf) = cpv.split_once('/').unwrap();
+        let pkg = pf.split_once('-').unwrap().0;
+        write_file(
+            &repo.join(format!("metadata/md5-cache/{cat}/{pf}")),
+            &format!(
+                "EAPI=8\nSLOT=0\nDESCRIPTION={short}\nKEYWORDS=amd64\nRDEPEND={rdep}\nDEPEND={rdep}\n"
+            ),
+        );
+        let check_line = if short == "top" {
+            "has_version dev-libs/left || die \"missing left\"\nhas_version dev-libs/right || die \"missing right\"\n"
+        } else {
+            ""
+        };
+        write_file(
+            &repo.join(format!("{cat}/{pkg}/{pf}.ebuild")),
+            &format!(
+                r#"EAPI=8
+DESCRIPTION="{short}"
+SLOT="0"
+KEYWORDS="amd64"
+src_unpack() {{ mkdir -p "${{S}}"; }}
+src_compile() {{
+    {check_line}
+    printf '#!/bin/sh\necho {short}\n' > "${{S}}/{short}-bin"
+}}
+src_install() {{ dobin "${{S}}/{short}-bin"; }}
+"#
+            ),
+        );
+    }
+
+    let out = Command::new(rmerge_bin())
+        .args([
+            "--lang",
+            "en",
+            "--root",
+            &root.to_string_lossy(),
+            "--config-root",
+            &root.to_string_lossy(),
+            "-j",
+            "4",
+            "-q",
+            "app-misc/top",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "parallel -j4 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    for short in ["base", "left", "right", "top"] {
+        assert!(root.join(format!("usr/bin/{short}-bin")).is_file());
+    }
+    assert!(root.join("var/db/pkg/app-misc/top-1.0/CONTENTS").is_file());
+}

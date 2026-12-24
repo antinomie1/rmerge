@@ -9,7 +9,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use rmerge_config::{PortageConfig, PortagePaths};
 use rmerge_ebuild::{IpcClient, SandboxPolicy, apply_sandbox_and_exec};
-use rmerge_fetch::sync_repositories;
+use rmerge_fetch::{DownloadOptions, SyncOptions, sync_repositories};
 use rmerge_merge::unmerge_package;
 use rmerge_pms::{Atom, Version};
 use rmerge_repo::{RepoIndex, Vdb, WorldFile};
@@ -98,6 +98,26 @@ struct Cli {
     /// Prefer binary packages from configured binhosts (`-g`)
     #[arg(short = 'g', long)]
     getbinpkg: bool,
+
+    /// Maximum parallel package builds (`-j`)
+    #[arg(short = 'j', long, default_value_t = 1)]
+    jobs: usize,
+
+    /// Throttle launching parallel builds above this 1-min load average (`-l`)
+    #[arg(short = 'l', long = "load-average")]
+    load_average: Option<f64>,
+
+    /// Maximum concurrent distfile downloads or repository sync workers
+    #[arg(long = "fetch-jobs", default_value_t = 4)]
+    fetch_jobs: usize,
+
+    /// Parallel HTTP Range download threads per large file
+    #[arg(long = "download-threads", default_value_t = 4)]
+    download_threads: usize,
+
+    /// Per-repository sync timeout in seconds
+    #[arg(long = "sync-timeout", default_value_t = 300)]
+    sync_timeout: u64,
 
     /// Search package names (`-s`)
     #[arg(short = 's', long)]
@@ -231,7 +251,13 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     // Handle subcommands and mode flags cleanly.
     if let Some(cmd) = &cli.command {
         return match cmd {
-            Commands::Sync { repo } => run_sync(&config, repo.as_deref(), t),
+            Commands::Sync { repo } => run_sync(
+                &config,
+                repo.as_deref(),
+                cli.fetch_jobs,
+                cli.sync_timeout,
+                t,
+            ),
             Commands::Cache => run_cache_rebuild(&config, t),
             Commands::Info => {
                 let index = RepoIndex::load_or_build(&config).map_err(|e| e.to_string())?;
@@ -252,7 +278,7 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     }
 
     if cli.sync {
-        return run_sync(&config, None, t);
+        return run_sync(&config, None, cli.fetch_jobs, cli.sync_timeout, t);
     }
     if cli.info {
         let index = RepoIndex::load_or_build(&config).map_err(|e| e.to_string())?;
@@ -334,6 +360,13 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     }
 
     let exec_opts = ExecuteOptions {
+        jobs: cli.jobs.max(1),
+        load_average: cli.load_average,
+        download: DownloadOptions {
+            concurrent_files: cli.fetch_jobs.max(1),
+            threads_per_file: cli.download_threads.max(1),
+            ..DownloadOptions::default()
+        },
         oneshot: cli.oneshot || cli.targets.iter().any(|s| s.starts_with('@')),
         buildpkg: cli.buildpkg || config.has_feature("buildpkg"),
         run_tests: config.has_feature("test"),
@@ -394,14 +427,29 @@ fn expand_cli_targets(
     Ok(out)
 }
 
-fn run_sync(config: &PortageConfig, only: Option<&str>, t: Text) -> Result<ExitCode, String> {
-    let synced = sync_repositories(config, only).map_err(|e| e.to_string())?;
+fn run_sync(
+    config: &PortageConfig,
+    only: Option<&str>,
+    concurrency: usize,
+    timeout_secs: u64,
+    t: Text,
+) -> Result<ExitCode, String> {
+    let sync_opts = SyncOptions {
+        concurrency: concurrency.max(1),
+        timeout_secs,
+    };
+    let synced = sync_repositories(config, only, &sync_opts).map_err(|e| e.to_string())?;
     let t0 = Instant::now();
     let idx = RepoIndex::rebuild(config).map_err(|e| e.to_string())?;
+    let summary = synced
+        .iter()
+        .map(|r| format!("{} ({:.0}ms)", r.repo, r.elapsed_ms))
+        .collect::<Vec<_>>()
+        .join(", ");
     println!(
         "{}: {} ({} ebuilds, {:.1}ms)",
         t.sync_done(),
-        synced.join(", "),
+        summary,
         idx.len(),
         t0.elapsed().as_secs_f64() * 1000.0
     );

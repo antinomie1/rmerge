@@ -970,6 +970,7 @@ dependencies = [
  "rmerge-config",
  "rmerge-pms",
  "rmerge-repo",
+ "tempfile",
  "thiserror",
  "ureq",
 ]

@@ -50,6 +50,19 @@ Each domain has a single authoritative crate:
 - `has_version`, `best_version`, and `ver_test` invoke `rmerge __helper` over a per-build Unix domain socket (`${T}/rmerge.ipc`) served from in-memory VDB, eliminating Python startup overhead.
 - Sandboxed phases re-exec `rmerge __sandbox-exec` (100% safe Rust): applies Linux Landlock LSM (read-only `/`, read-write only on build directories and standard device nodes) plus optional `unshare -r -n` network isolation before `CommandExt::exec("/bin/bash")`.
 
+## Concurrency, Downloads & Subprocess Reliability
+
+- **Multi-threaded downloading (`rmerge-fetch`)**:
+  - Concurrent multi-file pool (`--fetch-jobs`) across distfiles with mirror fallback and streaming Manifest verification.
+  - Files >= 2 MiB on HTTP Range-capable mirrors automatically split across `--download-threads` parallel Range workers writing directly to offsets via safe `FileExt::write_all_at` (zero lock contention, zero merge copy); falls back seamlessly to resumable single-stream download otherwise.
+- **Parallel DAG build scheduler (`rmerge`)**:
+  - Prefetches all plan distfiles concurrently before building.
+  - Dispatches ready packages whose `build_deps` are satisfied across up to `-j`/`--jobs` scoped worker threads with `/proc/loadavg` throttling (`-l`/`--load-average`).
+  - Serializes `${D}` -> `${ROOT}` merge and VDB commit behind a single atomic gate so builds run in parallel with zero VDB races.
+- **Non-hanging subprocess execution**:
+  - Repository sync (`--sync`) runs `git` (`-c gc.auto=0 -c maintenance.auto=false`, `GIT_TERMINAL_PROMPT=0`, `http.lowSpeedLimit/Time`) and `rsync` (`--timeout=60`) concurrently with `stdin(Stdio::null())`, anonymous temporary files for output capture (immune to detached grandchild FD inheritance), and hard wall-clock timeouts (`--sync-timeout`).
+  - Overlay metadata Bash evaluation and ebuild IPC sockets enforce strict timeouts so processes always exit cleanly.
+
 ## Portage On-Disk Compatibility
 
 | Portage Path / Format | Support |

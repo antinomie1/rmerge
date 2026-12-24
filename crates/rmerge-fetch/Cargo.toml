@@ -13,5 +13,6 @@ rayon.workspace = true
 rmerge-config.workspace = true
 rmerge-pms.workspace = true
 rmerge-repo.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 ureq.workspace = true

@@ -70,6 +70,9 @@ impl Drop for IpcServer {
 }
 
 fn handle_client(stream: UnixStream, vdb: &Vdb) -> std::io::Result<()> {
+    // Prevent a stalled peer from ever blocking `IpcServer::drop()` thread join.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     let mut line = String::new();

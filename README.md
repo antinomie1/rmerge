@@ -46,8 +46,8 @@ rmerge -S "text search"
 # Pretend world upgrade with USE diffs
 rmerge -pvuDN @world
 
-# Install with confirmation and GPKG binary package output
-rmerge -avb sys-apps/ripgrep
+# Install with confirmation, parallel builds, multi-threaded downloads, and GPKG output
+rmerge -avb -j4 -l8 --fetch-jobs 4 --download-threads 4 sys-apps/ripgrep
 
 # Preview / remove unreachable packages
 rmerge -pc
@@ -56,8 +56,8 @@ rmerge -ac
 # Unmerge a package
 rmerge -C app-misc/example
 
-# Synchronize repositories and rebuild binary cache
-rmerge --sync
+# Synchronize repositories in parallel and rebuild binary cache
+rmerge --sync --fetch-jobs 4 --sync-timeout 300
 rmerge cache
 
 # Override UI language or target root
