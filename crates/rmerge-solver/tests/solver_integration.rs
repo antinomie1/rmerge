@@ -127,9 +127,11 @@ fn pubgrub_respects_required_use_and_depclean() {
             rdepend: "dev-libs/kept".to_owned(),
             pdepend: String::new(),
             bdepend: String::new(),
+            idepend: String::new(),
             depend: String::new(),
             description: String::new(),
             counter: 1,
+            build_id: None,
             size: 10,
             build_time: 0,
             needed_elf2: Vec::new(),
@@ -147,9 +149,11 @@ fn pubgrub_respects_required_use_and_depclean() {
             rdepend: String::new(),
             pdepend: String::new(),
             bdepend: String::new(),
+            idepend: String::new(),
             depend: String::new(),
             description: String::new(),
             counter: 2,
+            build_id: None,
             size: 10,
             build_time: 0,
             needed_elf2: Vec::new(),
@@ -167,9 +171,11 @@ fn pubgrub_respects_required_use_and_depclean() {
             rdepend: String::new(),
             pdepend: String::new(),
             bdepend: String::new(),
+            idepend: String::new(),
             depend: String::new(),
             description: String::new(),
             counter: 3,
+            build_id: None,
             size: 10,
             build_time: 0,
             needed_elf2: Vec::new(),
@@ -184,4 +190,104 @@ fn pubgrub_respects_required_use_and_depclean() {
     assert_eq!(clean.protected_count, 2);
     assert_eq!(clean.removable.len(), 1);
     assert_eq!(clean.removable[0].to_string(), "dev-libs/orphan-1.0");
+}
+
+#[test]
+fn skips_newuse_rebuild_when_installed_rdep_conflicts() {
+    let (_dir, cfg) = empty_config();
+    // Ebuild would turn off `X`, but already-installed `gui-libs/gtk` requires `vulkan-loader[X]`.
+    let records = vec![
+        make_record(
+            "media-libs/vulkan-loader-1.4",
+            "0",
+            "",
+            &["X", "+wayland"],
+            "",
+        ),
+        make_record(
+            "gui-libs/gtk-4.0",
+            "4",
+            "media-libs/vulkan-loader[X,wayland]",
+            &["+X"],
+            "",
+        ),
+    ];
+    let index = RepoIndex::from_records(records, &cfg);
+
+    let mut vk_use = FxHashSet::default();
+    vk_use.insert("X".into());
+    vk_use.insert("wayland".into());
+
+    let mut gtk_use = FxHashSet::default();
+    gtk_use.insert("X".into());
+
+    let vdb = Vdb::from_packages(vec![
+        InstalledPkg {
+            cpv: "media-libs/vulkan-loader-1.4".parse().unwrap(),
+            eapi: Eapi::Eapi8,
+            slot: Slot::default(),
+            repository: "gentoo".into(),
+            use_flags: vk_use,
+            iuse: vec!["X".into(), "+wayland".into()],
+            rdepend: String::new(),
+            pdepend: String::new(),
+            bdepend: String::new(),
+            idepend: String::new(),
+            depend: String::new(),
+            description: String::new(),
+            counter: 1,
+            build_id: None,
+            size: 100,
+            build_time: 0,
+            needed_elf2: Vec::new(),
+            provides: String::new(),
+            requires: String::new(),
+            vdb_dir: PathBuf::new(),
+        },
+        InstalledPkg {
+            cpv: "gui-libs/gtk-4.0".parse().unwrap(),
+            eapi: Eapi::Eapi8,
+            slot: "4".parse().unwrap(),
+            repository: "gentoo".into(),
+            use_flags: gtk_use,
+            iuse: vec!["+X".into()],
+            rdepend: "media-libs/vulkan-loader[X,wayland]".to_owned(),
+            pdepend: String::new(),
+            bdepend: String::new(),
+            idepend: String::new(),
+            depend: String::new(),
+            description: String::new(),
+            counter: 2,
+            build_id: None,
+            size: 100,
+            build_time: 0,
+            needed_elf2: Vec::new(),
+            provides: String::new(),
+            requires: String::new(),
+            vdb_dir: PathBuf::new(),
+        },
+    ]);
+
+    let opts = SolveOptions {
+        update: true,
+        deep: true,
+        newuse: true,
+        ..SolveOptions::default()
+    };
+    let targets = vec![
+        "media-libs/vulkan-loader".parse::<Atom>().unwrap(),
+        "gui-libs/gtk".parse::<Atom>().unwrap(),
+    ];
+
+    let plan = resolve(&targets, &cfg, &index, &vdb, &opts).unwrap();
+    assert!(plan.actions.is_empty());
+    assert_eq!(plan.skipped_conflicts.len(), 1);
+    assert_eq!(
+        plan.skipped_conflicts[0].candidate.to_string(),
+        "media-libs/vulkan-loader-1.4"
+    );
+    assert_eq!(
+        plan.skipped_conflicts[0].required_by.to_string(),
+        "gui-libs/gtk-4.0"
+    );
 }

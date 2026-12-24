@@ -90,6 +90,7 @@ src_install() {
         &record.meta.slot,
         Some("testrepo"),
         &record.meta.iuse,
+        &record.meta.keywords,
     );
     assert!(eff_use.is_enabled("extra"));
 

@@ -38,7 +38,14 @@ pub fn compute_depclean(config: &PortageConfig, vdb: &Vdb, world: &WorldFile) ->
         let Some(pkg) = vdb.get_cpv(&cpv) else {
             continue;
         };
-        for dep_str in [&pkg.rdepend, &pkg.pdepend] {
+        // Match Portage `--depclean` default (`--with-bdeps=y`): preserve runtime and build deps.
+        for dep_str in [
+            &pkg.rdepend,
+            &pkg.pdepend,
+            &pkg.depend,
+            &pkg.bdepend,
+            &pkg.idepend,
+        ] {
             if dep_str.is_empty() {
                 continue;
             }

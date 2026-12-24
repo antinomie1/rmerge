@@ -60,6 +60,7 @@ pub struct SolveOptions {
     pub empty_tree: bool,
     pub nodeps: bool,
     pub onlydeps: bool,
+    pub getbinpkg: bool,
 }
 
 /// Classification of a planned merge operation (mirrors Portage `[ebuild  N/U/R/NS ]`).
@@ -99,15 +100,26 @@ pub struct PlannedAction {
     pub build_deps: Vec<Cpv>,
 }
 
+/// Update or rebuild skipped because it would violate an installed dependent's constraint.
+#[derive(Debug, Clone)]
+pub struct SkippedConflict {
+    pub candidate: Cpv,
+    pub installed: Cpv,
+    pub required_by: Cpv,
+    pub atom: Atom,
+}
+
 /// Complete resolved installation plan.
 #[derive(Debug, Clone, Default)]
 pub struct MergePlan {
     pub actions: Vec<PlannedAction>,
     pub blockers: Vec<Atom>,
+    pub skipped_conflicts: Vec<SkippedConflict>,
     pub total_packages: usize,
     pub new_count: usize,
     pub upgrade_count: usize,
     pub reinstall_count: usize,
+    pub binpkg_count: usize,
 }
 
 impl fmt::Display for ActionKind {
@@ -160,12 +172,21 @@ pub fn parse_user_target(input: &str, index: &RepoIndex) -> Result<Atom, SolverE
 }
 
 /// Checks if a package's effective USE differs from its installed VDB USE flags.
+/// Per Portage `--newuse` / `--changed-use`: masked, forced, and implicit IUSE flags do not
+/// trigger spurious rebuilds when added to or removed from `IUSE`.
 pub(crate) fn use_flags_changed(
     record: &EbuildRecord,
     eff: &EffectiveUse,
     installed: &InstalledPkg,
+    config: &PortageConfig,
     newuse: bool,
 ) -> bool {
+    let is_locked = |flag: &str| {
+        eff.masked.contains(flag)
+            || eff.forced.contains(flag)
+            || config.implicit_iuse.contains(flag)
+    };
+
     let cur_iuse: FxHashSet<&str> = record
         .meta
         .iuse
@@ -178,8 +199,12 @@ pub(crate) fn use_flags_changed(
         .map(|f| f.trim_start_matches(['+', '-']))
         .collect();
 
-    if newuse && cur_iuse != old_iuse {
-        return true;
+    if newuse {
+        for flag in cur_iuse.symmetric_difference(&old_iuse) {
+            if !is_locked(flag) {
+                return true;
+            }
+        }
     }
 
     for flag in &cur_iuse {

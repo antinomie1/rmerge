@@ -33,12 +33,14 @@ Each domain has a single authoritative crate:
 - Candidate versions inside each slot pool are sorted ascending by PMS Algorithm 3.1–3.7 and indexed by dense `u32`. PubGrub operates on `Ranges<u32>` so range intersections and complements execute as integer interval ops.
 - `REQUIRED_USE` is validated per selected candidate before expanding dependencies.
 - `|| ( ... )` groups prefer installed branches first, then left-to-right satisfiable branches.
-- Blockers (`!`, `!!`) never pull unrequested packages into the dependency graph; matching installed blockers are surfaced in the merge plan.
+- Blockers (`!`, `!!`) never pull unrequested packages into the dependency graph; active blockers matching planned actions are surfaced in the merge plan.
+- Reverse-dependency conflict skipping: during `--update` / `--newuse` / `--changed-use`, fixed-point checks against installed VDB `RDEPEND` trees skip conflicting upgrades/rebuilds (preserving working VDB packages) and report the blocking dependent atom.
+- Binhost integration (`--getbinpkg` / `FEATURES="getbinpkg"`): filtered `Packages` index matching over `/var/cache/edb/binhost` and `${PKGDIR}`, honoring `EMERGE_DEFAULT_OPTS` `--usepkg-exclude` / `--getbinpkg-exclude`.
 - Post-solve Kahn topological sorting orders `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND` while deferring `PDEPEND` to break cycles deterministically.
 
 ## Indexing & Caching (`rmerge-repo`)
 
-- Parallel scan of `metadata/md5-cache/<category>/<pf>` via `rayon` with `memchr` byte-slice parsing; overlays lacking `md5-cache` fall back to ebuild header scanning.
+- Parallel scan of `metadata/md5-cache/<category>/<pf>` via `rayon` with `memchr` byte-slice parsing; overlays lacking `md5-cache` reuse valid `/var/cache/edb/dep` entries first and fall back to parallel clean-room `/bin/bash` metadata evaluation (with `inherit` eclass expansion).
 - Serialized with `rkyv` to `/var/cache/rmerge/index.rkyv` (falling back to `$XDG_CACHE_HOME/rmerge/index.rkyv` for unprivileged users), validated against repository timestamps or git `HEAD`.
 - `/var/db/pkg` (VDB) is loaded in parallel via `rayon`.
 

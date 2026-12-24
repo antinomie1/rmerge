@@ -72,6 +72,20 @@ pub fn print_merge_plan(plan: &MergePlan, elapsed_ms: f64, verbose: bool, t: Tex
         ));
     }
 
+    if !plan.skipped_conflicts.is_empty() {
+        out_line("");
+        out_line(&format!(
+            "  {}",
+            styled_out(t.skipped_conflicts_header(), Style::new().yellow().bold())
+        ));
+        for sc in &plan.skipped_conflicts {
+            out_line(&format!(
+                "    - {} (kept {}; {} requires {})",
+                sc.candidate, sc.installed, sc.required_by, sc.atom
+            ));
+        }
+    }
+
     out_line("");
     let summary = t.format_summary(
         plan.total_packages,

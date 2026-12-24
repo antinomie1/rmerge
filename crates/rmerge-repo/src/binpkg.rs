@@ -6,8 +6,9 @@ use bzip2::read::BzDecoder;
 use compact_str::CompactString;
 use flate2::read::GzDecoder;
 use lzma_rust2::XzReader;
+use rmerge_config::PortageConfig;
 use rmerge_pms::{Cpv, Slot};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tar::{Archive, Builder, Header};
 
 use crate::RepoError;
@@ -41,22 +42,120 @@ impl BinPkgHeader {
 /// Entry from a Gentoo binary repository `${PKGDIR}/Packages` index.
 #[derive(Debug, Clone)]
 pub struct BinPkgIndexEntry {
+    pub binrepo: CompactString,
     pub cpv: Cpv,
     pub slot: Slot,
     pub build_id: Option<u64>,
+    pub build_time: u64,
     pub size: u64,
     pub path: Option<String>,
-    pub use_flags: Vec<CompactString>,
+    pub use_flags: FxHashSet<CompactString>,
+    pub iuse: Vec<CompactString>,
     pub rdepend: String,
     pub sha512: Option<String>,
     pub blake2b: Option<String>,
 }
 
+/// Aggregated index of locally cached binhost & `${PKGDIR}` `Packages` manifests.
+#[derive(Debug, Default)]
+pub struct BinHostIndex {
+    by_cpv: FxHashMap<Cpv, Vec<BinPkgIndexEntry>>,
+}
+
+impl BinHostIndex {
+    /// Loads cached binhost `Packages` entries matching `filter_cpvs` (if non-empty) from
+    /// `/var/cache/edb/binhost`, `binrepos.conf` locations, and `${PKGDIR}/Packages`.
+    /// Filtering raw blocks by `CPV:` avoids allocating tens of thousands of unused entries.
+    pub fn load_for_cpvs(config: &PortageConfig, filter_cpvs: &FxHashSet<String>) -> Self {
+        let mut by_cpv: FxHashMap<Cpv, Vec<BinPkgIndexEntry>> = FxHashMap::default();
+        let edb_binhost = config.paths.root.join("var/cache/edb/binhost");
+
+        let mut ingest = |raw: &str, repo_name: &str| {
+            for entry in parse_packages_index_filtered(raw, repo_name, filter_cpvs) {
+                by_cpv.entry(entry.cpv.clone()).or_default().push(entry);
+            }
+        };
+
+        let local_pkg_idx = config.pkgdir.join("Packages");
+        if let Ok(raw) = fs::read_to_string(&local_pkg_idx) {
+            ingest(&raw, "local");
+        }
+
+        for repo in config.binrepos.values() {
+            let mut candidates = Vec::new();
+            if let Some(loc) = &repo.location {
+                candidates.push(loc.join("Packages"));
+            }
+            if let Some(stripped) = repo
+                .sync_uri
+                .strip_prefix("https://")
+                .or_else(|| repo.sync_uri.strip_prefix("http://"))
+            {
+                let rel = stripped.trim_end_matches('/');
+                candidates.push(edb_binhost.join(rel).join("Packages"));
+            }
+
+            for path in candidates {
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    ingest(&raw, repo.name.as_str());
+                    break;
+                }
+            }
+        }
+
+        Self { by_cpv }
+    }
+
+    /// Loads all entries from configured binhosts.
+    pub fn load(config: &PortageConfig) -> Self {
+        Self::load_for_cpvs(config, &FxHashSet::default())
+    }
+
+    /// Finds the highest-priority binary package matching `cpv` and exact effective USE flags
+    /// (`--binpkg-respect-use=y` semantics).
+    pub fn find_matching(
+        &self,
+        cpv: &Cpv,
+        eff_use: &FxHashSet<CompactString>,
+        iuse: &[CompactString],
+    ) -> Option<&BinPkgIndexEntry> {
+        let entries = self.by_cpv.get(cpv)?;
+        let declared: FxHashSet<&str> = iuse
+            .iter()
+            .map(|f| f.trim_start_matches(['+', '-']))
+            .collect();
+        entries.iter().find(|entry| {
+            declared
+                .iter()
+                .all(|&flag| eff_use.contains(flag) == entry.use_flags.contains(flag))
+        })
+    }
+}
+
 /// Parses a Portage `${PKGDIR}/Packages` index file.
-pub fn parse_packages_index(raw: &str) -> Vec<BinPkgIndexEntry> {
+pub fn parse_packages_index(raw: &str, binrepo: &str) -> Vec<BinPkgIndexEntry> {
+    parse_packages_index_filtered(raw, binrepo, &FxHashSet::default())
+}
+
+fn parse_packages_index_filtered(
+    raw: &str,
+    binrepo: &str,
+    filter_cpvs: &FxHashSet<String>,
+) -> Vec<BinPkgIndexEntry> {
     let mut entries = Vec::new();
     // Sections are separated by blank lines; the first section is the global header.
     for block in raw.split("\n\n").skip(1) {
+        if !filter_cpvs.is_empty() {
+            let Some(cpv_val) = block
+                .lines()
+                .find_map(|l| l.strip_prefix("CPV:").map(str::trim))
+            else {
+                continue;
+            };
+            if !filter_cpvs.contains(cpv_val) {
+                continue;
+            }
+        }
         let mut fields: FxHashMap<&str, &str> = FxHashMap::default();
         for line in block.lines() {
             if let Some((k, v)) = line.split_once(':') {
@@ -74,19 +173,30 @@ pub fn parse_packages_index(raw: &str) -> Vec<BinPkgIndexEntry> {
             .and_then(|s| s.parse().ok())
             .unwrap_or_default();
         let build_id = fields.get("BUILD_ID").and_then(|s| s.parse().ok());
+        let build_time = fields
+            .get("BUILD_TIME")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         let size = fields.get("SIZE").and_then(|s| s.parse().ok()).unwrap_or(0);
         let use_flags = fields
             .get("USE")
             .map(|s| s.split_whitespace().map(CompactString::new).collect())
             .unwrap_or_default();
+        let iuse = fields
+            .get("IUSE")
+            .map(|s| s.split_whitespace().map(CompactString::new).collect())
+            .unwrap_or_default();
 
         entries.push(BinPkgIndexEntry {
+            binrepo: CompactString::new(binrepo),
             cpv,
             slot,
             build_id,
+            build_time,
             size,
             path: fields.get("PATH").map(|&s| s.to_owned()),
             use_flags,
+            iuse,
             rdepend: fields.get("RDEPEND").copied().unwrap_or("").to_owned(),
             sha512: fields.get("SHA512").map(|&s| s.to_owned()),
             blake2b: fields.get("BLAKE2B").map(|&s| s.to_owned()),

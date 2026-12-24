@@ -4,24 +4,27 @@ use std::collections::VecDeque;
 use compact_str::CompactString;
 use indexmap::IndexMap;
 use rmerge_config::PortageConfig;
-use rmerge_pms::Atom;
-use rmerge_pms::dep::{flatten_active_items, parse_dep_expr};
-use rmerge_repo::Vdb;
+use rmerge_pms::dep::{DepNode, flatten_active_items, parse_dep_expr};
+use rmerge_pms::{Atom, Cpv, Slot};
+use rmerge_repo::{BinHostIndex, InstalledPkg, Vdb};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::provider::{GentooProvider, SolverPkg};
-use crate::{ActionKind, MergePlan, PlannedAction, SolveOptions, use_flags_changed};
+use crate::{
+    ActionKind, MergePlan, PlannedAction, SkippedConflict, SolveOptions, use_flags_changed,
+};
 
 /// Transforms a solved `PubGrub` version assignment into a topologically ordered `MergePlan`.
 pub(crate) fn build_merge_plan(
     solution: &IndexMap<SolverPkg, u32>,
     provider: &GentooProvider<'_>,
     targets: &[Atom],
-    _config: &PortageConfig,
+    config: &PortageConfig,
     vdb: &Vdb,
     opts: &SolveOptions,
 ) -> MergePlan {
     let target_keys: FxHashSet<CompactString> = targets.iter().map(Atom::key).collect();
+    let use_binhost = opts.getbinpkg || config.has_feature("getbinpkg");
 
     // 1. Collect all resolved records and determine which need action (merge/upgrade/reinstall).
     let mut selected_by_key: FxHashMap<CompactString, Vec<SolverPkg>> = FxHashMap::default();
@@ -59,16 +62,25 @@ pub(crate) fn build_merge_plan(
                     Some(inst.cpv.clone()),
                     Some(inst.use_flags.clone()),
                 ),
-                Ordering::Less => (
-                    ActionKind::Downgrade,
-                    Some(inst.cpv.clone()),
-                    Some(inst.use_flags.clone()),
-                ),
+                Ordering::Less => {
+                    // Per Portage `--update`: never auto-downgrade an installed newer version
+                    // unless an explicit versioned target atom demands it.
+                    let explicit_version_pin =
+                        targets.iter().any(|t| t.key() == *key && t.op.is_some());
+                    if opts.update && !explicit_version_pin {
+                        continue;
+                    }
+                    (
+                        ActionKind::Downgrade,
+                        Some(inst.cpv.clone()),
+                        Some(inst.use_flags.clone()),
+                    )
+                }
                 Ordering::Equal => {
                     let subslot_changed =
                         rec.meta.slot.effective_subslot() != inst.slot.effective_subslot();
                     let flags_changed = (opts.newuse || opts.changed_use)
-                        && use_flags_changed(rec, &eff_use, inst, opts.newuse);
+                        && use_flags_changed(rec, &eff_use, inst, config, opts.newuse);
                     let forced =
                         opts.empty_tree || (is_explicit_target && !opts.update && !opts.onlydeps);
                     if subslot_changed || flags_changed || forced {
@@ -103,6 +115,32 @@ pub(crate) fn build_merge_plan(
                 build_deps: Vec::new(),
             },
         );
+    }
+
+    // 1b. Portage-compatible conflict-skip: if an update or `--newuse` rebuild would violate
+    //     an already-installed dependent's `RDEPEND` (which the currently installed package
+    //     satisfies), skip the conflicting update/rebuild and report it cleanly.
+    let skipped_conflicts = if !opts.empty_tree && (opts.update || opts.newuse || opts.changed_use)
+    {
+        prune_conflicting_rebuilds(&mut actions_map, vdb)
+    } else {
+        Vec::new()
+    };
+
+    // 1c. Tag surviving planned actions with matching binhost packages (fast filtered scan).
+    if use_binhost && !actions_map.is_empty() {
+        let needed_cpvs: FxHashSet<String> =
+            actions_map.values().map(|a| a.cpv.to_string()).collect();
+        let binhost = BinHostIndex::load_for_cpvs(config, &needed_cpvs);
+        for action in actions_map.values_mut() {
+            if !config.is_binpkg_excluded(&action.cpv, &action.slot, Some(&action.repo))
+                && binhost
+                    .find_matching(&action.cpv, &action.use_state.enabled, &action.iuse)
+                    .is_some()
+            {
+                action.is_binpkg = true;
+            }
+        }
     }
 
     // 2. Build dependency edges among planned actions (excluding PDEPEND to break cycles cleanly).
@@ -193,11 +231,20 @@ pub(crate) fn build_merge_plan(
         }
     }
 
-    let mut blockers = provider.blockers.borrow().clone();
+    // Only surface blockers that match packages actually involved in planned actions.
+    let action_keys: FxHashSet<CompactString> = actions_map.values().map(|a| a.cpv.key()).collect();
+    let mut blockers: Vec<Atom> = provider
+        .blockers
+        .borrow()
+        .iter()
+        .filter(|b| action_keys.contains(&b.key()))
+        .cloned()
+        .collect();
     blockers.sort_by_key(ToString::to_string);
     blockers.dedup();
     let mut plan = MergePlan {
         blockers,
+        skipped_conflicts,
         ..MergePlan::default()
     };
 
@@ -208,10 +255,221 @@ pub(crate) fn build_merge_plan(
                 ActionKind::Upgrade | ActionKind::Downgrade => plan.upgrade_count += 1,
                 ActionKind::Reinstall => plan.reinstall_count += 1,
             }
+            if action.is_binpkg {
+                plan.binpkg_count += 1;
+            }
             plan.actions.push(action);
         }
     }
     plan.total_packages = plan.actions.len();
 
     plan
+}
+
+/// Checks every planned replacement against installed VDB `RDEPEND` constraints.
+/// Runs to a fixed point so cascading conflicts (e.g. `opam` skipped -> `cmdliner` skipped)
+/// are detected accurately just like Portage's backtracking skip logic.
+fn prune_conflicting_rebuilds(
+    actions_map: &mut IndexMap<SolverPkg, PlannedAction>,
+    vdb: &Vdb,
+) -> Vec<SkippedConflict> {
+    // Fast pre-filter: only parse RDEPEND of VDB packages that mention at least one planned key.
+    let candidate_keys: Vec<CompactString> = actions_map
+        .values()
+        .filter(|a| a.replacing.is_some())
+        .map(|a| a.cpv.key())
+        .collect();
+    if candidate_keys.is_empty() {
+        return Vec::new();
+    }
+
+    let vdb_rdeps: Vec<(&InstalledPkg, Vec<DepNode<Atom>>)> = vdb
+        .packages
+        .iter()
+        .filter(|p| {
+            !p.rdepend.is_empty()
+                && candidate_keys
+                    .iter()
+                    .any(|k| p.rdepend.contains(k.as_str()))
+        })
+        .filter_map(|p| Some((p, parse_dep_expr(&p.rdepend).ok()?)))
+        .collect();
+
+    let mut skipped = Vec::new();
+
+    loop {
+        let mut to_remove: Vec<(SolverPkg, SkippedConflict)> = Vec::new();
+
+        for (pkg, action) in actions_map.iter() {
+            let Some(ref old_cpv) = action.replacing else {
+                continue;
+            };
+            let Some(old_inst) = vdb.get_cpv(old_cpv) else {
+                continue;
+            };
+
+            let target_key = action.cpv.key();
+
+            for &(dependent, ref dep_ast) in &vdb_rdeps {
+                if dependent.cpv == old_inst.cpv || dependent.cpv == action.cpv {
+                    continue;
+                }
+                // If `dependent` itself is being upgraded/reinstalled in `actions_map` to a
+                // different version, skip checking its old VDB RDEPEND.
+                let dep_slot_key = SolverPkg::Slot {
+                    key: dependent.cpv.key(),
+                    slot: dependent.slot.slot.clone(),
+                };
+                if let Some(dep_action) = actions_map.get(&dep_slot_key)
+                    && dep_action.cpv != dependent.cpv
+                {
+                    continue;
+                }
+
+                if let Some(broken_atom) = find_broken_rdep_atom(
+                    dep_ast,
+                    dependent,
+                    &target_key,
+                    old_inst,
+                    &action.cpv,
+                    &action.slot,
+                    &action.repo,
+                    &action.iuse,
+                    &action.use_state.enabled,
+                ) {
+                    to_remove.push((
+                        pkg.clone(),
+                        SkippedConflict {
+                            candidate: action.cpv.clone(),
+                            installed: old_inst.cpv.clone(),
+                            required_by: dependent.cpv.clone(),
+                            atom: broken_atom,
+                        },
+                    ));
+                    break;
+                }
+            }
+        }
+
+        if to_remove.is_empty() {
+            break;
+        }
+        for (pkg, conflict) in to_remove {
+            actions_map.shift_remove(&pkg);
+            skipped.push(conflict);
+        }
+    }
+
+    skipped
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_broken_rdep_atom(
+    nodes: &[DepNode<Atom>],
+    dependent: &InstalledPkg,
+    target_key: &str,
+    old_inst: &InstalledPkg,
+    new_cpv: &Cpv,
+    new_slot: &Slot,
+    new_repo: &str,
+    new_iuse: &[CompactString],
+    new_enabled: &FxHashSet<CompactString>,
+) -> Option<Atom> {
+    for node in nodes {
+        match node {
+            DepNode::Item(atom) => {
+                if atom.is_blocker() || atom.key() != target_key {
+                    continue;
+                }
+                let old_ok = atom_matches_state(
+                    atom,
+                    &old_inst.cpv,
+                    &old_inst.slot,
+                    Some(&old_inst.repository),
+                    &old_inst.iuse,
+                    &old_inst.use_flags,
+                    &dependent.use_flags,
+                );
+                if !old_ok {
+                    continue;
+                }
+                let new_ok = atom_matches_state(
+                    atom,
+                    new_cpv,
+                    new_slot,
+                    Some(new_repo),
+                    new_iuse,
+                    new_enabled,
+                    &dependent.use_flags,
+                );
+                if !new_ok {
+                    return Some(atom.clone());
+                }
+            }
+            DepNode::AllOf(children) => {
+                if let Some(a) = find_broken_rdep_atom(
+                    children,
+                    dependent,
+                    target_key,
+                    old_inst,
+                    new_cpv,
+                    new_slot,
+                    new_repo,
+                    new_iuse,
+                    new_enabled,
+                ) {
+                    return Some(a);
+                }
+            }
+            DepNode::UseCond {
+                flag,
+                negated,
+                children,
+            } => {
+                if dependent.use_flags.contains(flag.as_str()) != *negated
+                    && let Some(a) = find_broken_rdep_atom(
+                        children,
+                        dependent,
+                        target_key,
+                        old_inst,
+                        new_cpv,
+                        new_slot,
+                        new_repo,
+                        new_iuse,
+                        new_enabled,
+                    )
+                {
+                    return Some(a);
+                }
+            }
+            // AnyOf (`||`) groups may be satisfied by sibling branches; do not falsely block.
+            DepNode::AnyOf(_) | DepNode::ExactlyOne(_) | DepNode::AtMostOne(_) => {}
+        }
+    }
+    None
+}
+
+fn atom_matches_state(
+    atom: &Atom,
+    cpv: &Cpv,
+    slot: &Slot,
+    repo: Option<&str>,
+    iuse: &[CompactString],
+    use_flags: &FxHashSet<CompactString>,
+    parent_use: &FxHashSet<CompactString>,
+) -> bool {
+    if !atom.matches_pkg(cpv, slot, repo) {
+        return false;
+    }
+    for ud in &atom.use_deps {
+        let in_iuse = iuse
+            .iter()
+            .any(|f| f.trim_start_matches(['+', '-']) == ud.flag.as_str());
+        let state = in_iuse.then(|| use_flags.contains(&ud.flag));
+        let parent_on = parent_use.contains(&ud.flag);
+        if !ud.is_satisfied(state, parent_on) {
+            return false;
+        }
+    }
+    true
 }

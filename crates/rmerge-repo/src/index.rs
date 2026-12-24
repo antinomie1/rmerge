@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use crate::RepoError;
 
 const CACHE_MAGIC: u32 = 0x524D_5247; // "RMRG"
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// Indexed ebuild record combining identity, repository origin, and parsed `md5-cache` metadata.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
@@ -217,18 +217,31 @@ impl RepoIndex {
 }
 
 fn scan_all_repos(config: &PortageConfig) -> Vec<EbuildRecord> {
-    let mut all = Vec::with_capacity(32_768);
+    let eclass_dirs: Vec<PathBuf> = config
+        .repos
+        .repos
+        .values()
+        .map(|r| r.location.join("eclass"))
+        .filter(|p| p.is_dir())
+        .collect();
+    let edb_dep_root = config.paths.root.join("var/cache/edb/dep");
+
+    let mut all = Vec::with_capacity(36_000);
     for repo in config.repos.repos.values() {
-        let mut recs = scan_single_repo(repo);
+        let mut recs = scan_single_repo(repo, &edb_dep_root, &eclass_dirs);
         all.append(&mut recs);
     }
     all
 }
 
-fn scan_single_repo(repo: &RepoConfig) -> Vec<EbuildRecord> {
+fn scan_single_repo(
+    repo: &RepoConfig,
+    edb_dep_root: &Path,
+    eclass_dirs: &[PathBuf],
+) -> Vec<EbuildRecord> {
     let cache_dir = repo.location.join("metadata/md5-cache");
     if !cache_dir.is_dir() {
-        return scan_uncached_overlay(repo);
+        return scan_uncached_overlay(repo, edb_dep_root, eclass_dirs);
     }
 
     // `metadata/md5-cache` is strictly 2 levels deep: `<category>/<pf>`.
@@ -348,12 +361,26 @@ fn cache_candidate_paths(config: &PortageConfig) -> Vec<PathBuf> {
     paths
 }
 
-/// Fast fallback scanner for local overlays that do not carry `metadata/md5-cache`.
-fn scan_uncached_overlay(repo: &RepoConfig) -> Vec<EbuildRecord> {
+/// Metadata scanner for overlays without `metadata/md5-cache`:
+/// 1. Reuses Portage's `/var/cache/edb/dep/<repo_location>/<cat>/<pf>` when present & valid.
+/// 2. Falls back to clean-room parallel `/bin/bash` sourcing (with `inherit` eclass expansion)
+///    so conditionals like `if [[ ${PV} == 9999 ]]` and eclass-injected `IUSE` evaluate accurately.
+fn scan_uncached_overlay(
+    repo: &RepoConfig,
+    edb_dep_root: &Path,
+    eclass_dirs: &[PathBuf],
+) -> Vec<EbuildRecord> {
     let Ok(entries) = fs::read_dir(&repo.location) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut ebuilds: Vec<(
+        CompactString,
+        CompactString,
+        rmerge_pms::Version,
+        String,
+        PathBuf,
+    )> = Vec::new();
+
     for cat_entry in entries.filter_map(Result::ok) {
         let cat_path = cat_entry.path();
         if !cat_path.is_dir() {
@@ -386,20 +413,155 @@ fn scan_uncached_overlay(repo: &RepoConfig) -> Vec<EbuildRecord> {
                 let Some((pkg, version)) = rmerge_pms::atom::split_pv(pf) else {
                     continue;
                 };
-                let meta = parse_ebuild_header_fallback(&file.path());
-                out.push(EbuildRecord {
-                    repo: repo.name.clone(),
-                    cpv: Cpv {
-                        category: CompactString::new(&cat_name),
-                        package: CompactString::new(pkg),
-                        version,
-                    },
-                    meta,
-                });
+                ebuilds.push((
+                    CompactString::new(&cat_name),
+                    CompactString::new(pkg),
+                    version,
+                    pf.to_owned(),
+                    file.path(),
+                ));
             }
         }
     }
-    out
+
+    let edb_repo_cache = edb_dep_root.join(
+        repo.location
+            .strip_prefix("/")
+            .unwrap_or(repo.location.as_path()),
+    );
+    let mut repo_eclasses = Vec::with_capacity(eclass_dirs.len() + 1);
+    let own_ec = repo.location.join("eclass");
+    if own_ec.is_dir() {
+        repo_eclasses.push(own_ec);
+    }
+    for ec in eclass_dirs {
+        if !repo_eclasses.contains(ec) {
+            repo_eclasses.push(ec.clone());
+        }
+    }
+    let eclass_path = repo_eclasses
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+
+    let repo_name = &repo.name;
+    ebuilds
+        .par_iter()
+        .map(|(cat, pkg, version, pf, eb_path)| {
+            // Tier 1: reuse Portage edb/dep cache if file exists and MD5 matches current ebuild.
+            let edb_entry = edb_repo_cache.join(cat.as_str()).join(pf);
+            let meta = try_read_edb_dep_entry(&edb_entry, eb_path)
+                .or_else(|| eval_ebuild_metadata_bash(cat, pkg, version, eb_path, &eclass_path))
+                .unwrap_or_else(|| parse_ebuild_header_fallback(eb_path));
+
+            EbuildRecord {
+                repo: repo_name.clone(),
+                cpv: Cpv {
+                    category: cat.clone(),
+                    package: pkg.clone(),
+                    version: version.clone(),
+                },
+                meta,
+            }
+        })
+        .collect()
+}
+
+fn try_read_edb_dep_entry(edb_path: &Path, ebuild_path: &Path) -> Option<Md5Cache> {
+    let bytes = fs::read(edb_path).ok()?;
+    let meta = Md5Cache::parse(&bytes).ok()?;
+    if !meta.md5.is_empty()
+        && let Ok(actual_md5) = crate::crypto::compute_file_md5(ebuild_path)
+        && !actual_md5.eq_ignore_ascii_case(&meta.md5)
+    {
+        return None;
+    }
+    Some(meta)
+}
+
+/// Evaluates an ebuild's metadata phase via `/bin/bash` using a minimal clean-room PMS loader.
+fn eval_ebuild_metadata_bash(
+    cat: &str,
+    pkg: &str,
+    version: &rmerge_pms::Version,
+    ebuild_path: &Path,
+    eclass_path: &str,
+) -> Option<Md5Cache> {
+    const META_EVAL_SCRIPT: &str = r#"
+set +e
+EAPI=0
+INHERITED=""
+_E_IUSE="" _E_DEPEND="" _E_RDEPEND="" _E_BDEPEND="" _E_IDEPEND="" _E_PDEPEND="" _E_REQUIRED_USE="" _E_RESTRICT="" _E_PROPERTIES=""
+EXPORT_FUNCTIONS() { :; }
+has() { local n="$1"; shift; local x; for x in "$@"; do [[ "$x" == "$n" ]] && return 0; done; return 1; }
+inherit() {
+    local ec dir found IFS=':'
+    local -a dirs=(${RMERGE_ECLASS_DIRS:-})
+    unset IFS
+    for ec in "$@"; do
+        has "$ec" ${INHERITED} && continue
+        found=""
+        for dir in "${dirs[@]}"; do
+            if [[ -f "${dir}/${ec}.eclass" ]]; then found="${dir}/${ec}.eclass"; break; fi
+        done
+        [[ -n "$found" ]] || continue
+        local ECLASS="$ec"
+        INHERITED="${INHERITED:+$INHERITED }${ec}"
+        local _sav_iuse="${IUSE:-}" _sav_dep="${DEPEND:-}" _sav_rdep="${RDEPEND:-}" _sav_bdep="${BDEPEND:-}" _sav_idep="${IDEPEND:-}" _sav_pdep="${PDEPEND:-}" _sav_req="${REQUIRED_USE:-}" _sav_res="${RESTRICT:-}" _sav_prop="${PROPERTIES:-}"
+        IUSE="" DEPEND="" RDEPEND="" BDEPEND="" IDEPEND="" PDEPEND="" REQUIRED_USE="" RESTRICT="" PROPERTIES=""
+        source "$found" 2>/dev/null
+        [[ -n "${IUSE:-}" ]] && _E_IUSE="${_E_IUSE:+$_E_IUSE }${IUSE}"
+        [[ -n "${DEPEND:-}" ]] && _E_DEPEND="${_E_DEPEND:+$_E_DEPEND }${DEPEND}"
+        [[ -n "${RDEPEND:-}" ]] && _E_RDEPEND="${_E_RDEPEND:+$_E_RDEPEND }${RDEPEND}"
+        [[ -n "${BDEPEND:-}" ]] && _E_BDEPEND="${_E_BDEPEND:+$_E_BDEPEND }${BDEPEND}"
+        [[ -n "${IDEPEND:-}" ]] && _E_IDEPEND="${_E_IDEPEND:+$_E_IDEPEND }${IDEPEND}"
+        [[ -n "${PDEPEND:-}" ]] && _E_PDEPEND="${_E_PDEPEND:+$_E_PDEPEND }${PDEPEND}"
+        [[ -n "${REQUIRED_USE:-}" ]] && _E_REQUIRED_USE="${_E_REQUIRED_USE:+$_E_REQUIRED_USE }${REQUIRED_USE}"
+        [[ -n "${RESTRICT:-}" ]] && _E_RESTRICT="${_E_RESTRICT:+$_E_RESTRICT }${RESTRICT}"
+        [[ -n "${PROPERTIES:-}" ]] && _E_PROPERTIES="${_E_PROPERTIES:+$_E_PROPERTIES }${PROPERTIES}"
+        IUSE="${_sav_iuse}" DEPEND="${_sav_dep}" RDEPEND="${_sav_rdep}" BDEPEND="${_sav_bdep}" IDEPEND="${_sav_idep}" PDEPEND="${_sav_pdep}" REQUIRED_USE="${_sav_req}" RESTRICT="${_sav_res}" PROPERTIES="${_sav_prop}"
+    done
+}
+source "$1" 2>/dev/null
+IUSE="${_E_IUSE:+$_E_IUSE }${IUSE:-}"
+DEPEND="${_E_DEPEND:+$_E_DEPEND }${DEPEND:-}"
+RDEPEND="${_E_RDEPEND:+$_E_RDEPEND }${RDEPEND:-}"
+BDEPEND="${_E_BDEPEND:+$_E_BDEPEND }${BDEPEND:-}"
+IDEPEND="${_E_IDEPEND:+$_E_IDEPEND }${IDEPEND:-}"
+PDEPEND="${_E_PDEPEND:+$_E_PDEPEND }${PDEPEND:-}"
+REQUIRED_USE="${_E_REQUIRED_USE:+$_E_REQUIRED_USE }${REQUIRED_USE:-}"
+RESTRICT="${_E_RESTRICT:+$_E_RESTRICT }${RESTRICT:-}"
+PROPERTIES="${_E_PROPERTIES:+$_E_PROPERTIES }${PROPERTIES:-}"
+for k in EAPI SLOT DESCRIPTION HOMEPAGE LICENSE KEYWORDS IUSE DEPEND RDEPEND BDEPEND IDEPEND PDEPEND REQUIRED_USE SRC_URI RESTRICT PROPERTIES; do
+    v="${!k}"
+    v="${v//$'\n'/ }"
+    printf '%s=%s\n' "$k" "$v"
+done
+"#;
+
+    let pv = version.without_revision().to_string();
+    let pr = format!("r{}", version.revision_digits());
+    let pvr = version.to_string();
+    let p = format!("{pkg}-{pv}");
+    let pf = format!("{pkg}-{pvr}");
+
+    let output = std::process::Command::new("/bin/bash")
+        .args(["-c", META_EVAL_SCRIPT, "_", &ebuild_path.to_string_lossy()])
+        .env("CATEGORY", cat)
+        .env("PN", pkg)
+        .env("PV", &pv)
+        .env("PR", &pr)
+        .env("PVR", &pvr)
+        .env("P", &p)
+        .env("PF", &pf)
+        .env("RMERGE_ECLASS_DIRS", eclass_path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Md5Cache::parse(&output.stdout).ok()
 }
 
 fn parse_ebuild_header_fallback(path: &Path) -> Md5Cache {

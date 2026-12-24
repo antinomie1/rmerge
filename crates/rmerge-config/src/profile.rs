@@ -22,6 +22,12 @@ pub struct ProfileStack {
     pub use_force: FxHashSet<CompactString>,
     pub package_use_mask: Vec<AtomRule>,
     pub package_use_force: Vec<AtomRule>,
+    pub use_stable_mask: FxHashSet<CompactString>,
+    pub use_stable_force: FxHashSet<CompactString>,
+    pub package_use_stable_mask: Vec<AtomRule>,
+    pub package_use_stable_force: Vec<AtomRule>,
+    pub use_stable: FxHashSet<CompactString>,
+    pub package_use_stable: Vec<AtomRule>,
 }
 
 impl ProfileStack {
@@ -85,6 +91,36 @@ impl ProfileStack {
             let pkg_use_force = dir.join("package.use.force");
             if pkg_use_force.exists() {
                 parse_atom_values_file(&pkg_use_force, &mut stack.package_use_force)?;
+            }
+
+            let use_stable_mask = dir.join("use.stable.mask");
+            if use_stable_mask.exists() {
+                apply_flag_set_path(&use_stable_mask, &mut stack.use_stable_mask)?;
+            }
+
+            let use_stable_force = dir.join("use.stable.force");
+            if use_stable_force.exists() {
+                apply_flag_set_path(&use_stable_force, &mut stack.use_stable_force)?;
+            }
+
+            let pkg_use_stable_mask = dir.join("package.use.stable.mask");
+            if pkg_use_stable_mask.exists() {
+                parse_atom_values_file(&pkg_use_stable_mask, &mut stack.package_use_stable_mask)?;
+            }
+
+            let pkg_use_stable_force = dir.join("package.use.stable.force");
+            if pkg_use_stable_force.exists() {
+                parse_atom_values_file(&pkg_use_stable_force, &mut stack.package_use_stable_force)?;
+            }
+
+            let use_stable = dir.join("use.stable");
+            if use_stable.exists() {
+                apply_flag_set_path(&use_stable, &mut stack.use_stable)?;
+            }
+
+            let pkg_use_stable = dir.join("package.use.stable");
+            if pkg_use_stable.exists() {
+                parse_atom_values_file(&pkg_use_stable, &mut stack.package_use_stable)?;
             }
         }
 

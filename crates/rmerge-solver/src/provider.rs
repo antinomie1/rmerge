@@ -49,6 +49,8 @@ pub(crate) struct SlotPool<'a> {
     pub candidates: Vec<&'a EbuildRecord>,
     pub effective_uses: Vec<EffectiveUse>,
     pub installed_idx: Option<u32>,
+    /// True when the installed VDB version in this slot is strictly newer than all tree candidates.
+    pub installed_newer_than_tree: bool,
 }
 
 /// High-speed `astral-pubgrub` dependency provider over Gentoo repositories and VDB.
@@ -187,21 +189,33 @@ impl<'a> GentooProvider<'a> {
         let effective_uses: Vec<EffectiveUse> = candidates
             .iter()
             .map(|r| {
-                self.config
-                    .effective_use(&r.cpv, &r.meta.slot, Some(&r.repo), &r.meta.iuse)
+                self.config.effective_use(
+                    &r.cpv,
+                    &r.meta.slot,
+                    Some(&r.repo),
+                    &r.meta.iuse,
+                    &r.meta.keywords,
+                )
             })
             .collect();
 
-        let installed_idx = self
+        let same_slot_inst = self
             .vdb
             .installed_for(key)
-            .find(|inst| inst.slot.slot == *slot)
-            .and_then(|inst| {
-                candidates
-                    .iter()
-                    .position(|r| r.cpv.version == inst.cpv.version)
-                    .map(|p| p as u32)
-            });
+            .find(|inst| inst.slot.slot == *slot);
+
+        let installed_idx = same_slot_inst.and_then(|inst| {
+            candidates
+                .iter()
+                .position(|r| r.cpv.version == inst.cpv.version)
+                .map(|p| p as u32)
+        });
+
+        let installed_newer_than_tree = same_slot_inst.is_some_and(|inst| {
+            candidates
+                .last()
+                .is_some_and(|newest| inst.cpv.version > newest.cpv.version)
+        });
 
         self.pools.borrow_mut().insert(
             pkg.clone(),
@@ -209,6 +223,7 @@ impl<'a> GentooProvider<'a> {
                 candidates,
                 effective_uses,
                 installed_idx,
+                installed_newer_than_tree,
             },
         );
     }
@@ -296,6 +311,16 @@ impl<'a> GentooProvider<'a> {
         for node in nodes {
             match node {
                 DepNode::Item(atom) => {
+                    // When not updating, an installed package that already satisfies a dependency
+                    // atom (even if its exact version was removed from the ebuild tree) must not
+                    // trigger an unsolicited upgrade.
+                    if !self.opts.update
+                        && !self.opts.empty_tree
+                        && !atom.is_blocker()
+                        && !self.vdb.find_matching(atom).is_empty()
+                    {
+                        continue;
+                    }
                     if let Some((pkg, range)) = self.atom_to_constraint(atom, Some(parent_use)) {
                         if range.is_empty() && !self.vdb.find_matching(atom).is_empty() {
                             continue;
@@ -502,7 +527,7 @@ impl DependencyProvider for GentooProvider<'_> {
         }
 
         self.ensure_pool(package);
-        let (rec, eff_use, is_already_installed) = {
+        let (rec, eff_use, is_already_installed, skip_downgrade_deps) = {
             let pools = self.pools.borrow();
             let Some(pool) = pools.get(package) else {
                 return Ok(Dependencies::Unavailable("package pool missing".to_owned()));
@@ -517,8 +542,14 @@ impl DependencyProvider for GentooProvider<'_> {
                 rec,
                 pool.effective_uses[idx].clone(),
                 pool.installed_idx == Some(*version),
+                self.opts.update && pool.installed_newer_than_tree,
             )
         };
+
+        // Do not expand dependencies of an older tree version when keeping a newer VDB package.
+        if skip_downgrade_deps {
+            return Ok(Dependencies::Available(DependencyConstraints::default()));
+        }
 
         // Validate REQUIRED_USE on selected package version.
         if !rec.meta.required_use.is_empty()

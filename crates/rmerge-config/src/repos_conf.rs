@@ -30,6 +30,7 @@ pub struct ReposConfig {
 pub struct BinRepoConfig {
     pub name: CompactString,
     pub sync_uri: String,
+    pub location: Option<PathBuf>,
     pub priority: i32,
 }
 
@@ -161,10 +162,12 @@ pub fn load_binrepos(
             continue;
         }
         let mut sync_uri = None;
+        let mut location = None;
         let mut priority = 0;
         for (k, v) in pairs {
             match k.as_str() {
                 "sync-uri" => sync_uri = Some(v),
+                "location" => location = Some(PathBuf::from(v)),
                 "priority" => {
                     if let Ok(p) = v.parse::<i32>() {
                         priority = p;
@@ -180,6 +183,7 @@ pub fn load_binrepos(
                 BinRepoConfig {
                     name,
                     sync_uri: uri,
+                    location,
                     priority,
                 },
             );

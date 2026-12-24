@@ -9,7 +9,9 @@ pub mod vdb;
 use std::path::PathBuf;
 use thiserror::Error;
 
-pub use binpkg::{BinPkgFormat, BinPkgHeader, BinPkgIndexEntry, GpkgBuilder, read_binpkg_metadata};
+pub use binpkg::{
+    BinHostIndex, BinPkgFormat, BinPkgHeader, BinPkgIndexEntry, GpkgBuilder, read_binpkg_metadata,
+};
 pub use crypto::{FileDigests, compute_file_digests, verify_manifest_entry};
 pub use index::{EbuildRecord, RepoIndex};
 pub use lock::FileLock;

@@ -146,6 +146,13 @@ impl Text {
         self.pick("Completed", "已完成")
     }
 
+    pub const fn skipped_conflicts_header(self) -> &'static str {
+        self.pick(
+            "Skipped updates/rebuilds due to installed reverse-dependency conflicts:",
+            "因与已安装包的反向依赖冲突而跳过以下更新/重装：",
+        )
+    }
+
     pub const fn error_label(self) -> &'static str {
         self.pick("error", "错误")
     }

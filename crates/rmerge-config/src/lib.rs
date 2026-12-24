@@ -106,9 +106,13 @@ pub struct PortageConfig {
     pub rules: UserRules,
     pub global_use_enabled: FxHashSet<CompactString>,
     pub global_use_disabled: FxHashSet<CompactString>,
+    /// Lowercase `USE_EXPAND` prefixes (e.g. `"l10n_"`, `"video_cards_"`) explicitly configured
+    /// in `make.defaults` / `make.conf`, which implicitly disable unlisted flags of that group.
+    pub defined_use_expand_prefixes: Vec<CompactString>,
     pub implicit_iuse: FxHashSet<CompactString>,
     pub accept_keywords: Vec<CompactString>,
     pub features: FxHashSet<CompactString>,
+    pub getbinpkg_exclude: Vec<Atom>,
     pub config_protect: Vec<String>,
     pub config_protect_mask: Vec<String>,
     pub distdir: PathBuf,
@@ -124,14 +128,18 @@ impl PortageConfig {
         let profile = ProfileStack::load(&paths, &repos)?;
 
         // Start from profile make.defaults, then layer /etc/portage/make.conf incrementally.
+        // Track which variables were explicitly set by the user in make.conf / environment.
         let mut vars = profile.vars.clone();
+        let mut user_vars = FxHashMap::default();
         let make_conf = paths.etc_portage().join("make.conf");
         if make_conf.is_file() {
             shell_vars::load_profile_defaults_into(&make_conf, &mut vars)?;
+            let _ = shell_vars::load_file_into(&make_conf, &mut user_vars);
         } else {
             let legacy = paths.config_root.join("etc/make.conf");
             if legacy.is_file() {
                 shell_vars::load_profile_defaults_into(&legacy, &mut vars)?;
+                let _ = shell_vars::load_file_into(&legacy, &mut user_vars);
             }
         }
 
@@ -176,8 +184,9 @@ impl PortageConfig {
             }
         }
 
-        // Expand USE_EXPAND variables (e.g. PYTHON_TARGETS, ABI_X86, KERNEL, ELIBC).
+        // Expand USE_EXPAND variables (e.g. PYTHON_TARGETS, ABI_X86, L10N, VIDEO_CARDS).
         let mut implicit_iuse = FxHashSet::default();
+        let mut defined_use_expand_prefixes = Vec::new();
         if let Some(arch) = vars.get("ARCH") {
             let a = CompactString::new(arch.trim());
             if !a.is_empty() {
@@ -198,6 +207,12 @@ impl PortageConfig {
             for var_name in expand_list.split_whitespace() {
                 if let Some(vals) = vars.get(var_name) {
                     let prefix = var_name.to_ascii_lowercase();
+                    // Only user-specified USE_EXPAND vars (make.conf / env) implicitly disable
+                    // unlisted ebuild `+flag` defaults (e.g. L10N in make.conf vs LUA_SINGLE_TARGET
+                    // only in profile make.defaults).
+                    if user_vars.contains_key(var_name) || std::env::var_os(var_name).is_some() {
+                        defined_use_expand_prefixes.push(CompactString::from(format!("{prefix}_")));
+                    }
                     let is_imp = implicit_expands.contains(var_name);
                     for v in vals.split_whitespace() {
                         if let Some(neg) = v.strip_prefix('-') {
@@ -216,6 +231,9 @@ impl PortageConfig {
                 }
             }
         }
+
+        let getbinpkg_exclude =
+            parse_binpkg_excludes(vars.get("EMERGE_DEFAULT_OPTS").map_or("", String::as_str));
 
         let accept_keywords = vars.get("ACCEPT_KEYWORDS").map_or_else(
             || vec![CompactString::const_new("amd64")],
@@ -256,9 +274,11 @@ impl PortageConfig {
             rules,
             global_use_enabled,
             global_use_disabled,
+            defined_use_expand_prefixes,
             implicit_iuse,
             accept_keywords,
             features,
+            getbinpkg_exclude,
             config_protect,
             config_protect_mask,
             distdir,
@@ -367,16 +387,63 @@ impl PortageConfig {
         false
     }
 
+    /// Returns true if `cpv` is considered stable-keyworded under PMS Section 5.2.10
+    /// (i.e. `use.stable.mask` and `use.stable.force` apply).
+    pub fn is_stable_keyworded(
+        &self,
+        cpv: &Cpv,
+        slot: &Slot,
+        repo: Option<&str>,
+        pkg_keywords: &[CompactString],
+    ) -> bool {
+        let mut accepted: Vec<&str> = self
+            .accept_keywords
+            .iter()
+            .map(CompactString::as_str)
+            .collect();
+        for rule in &self.rules.package_accept_keywords {
+            if rule.atom.matches_pkg(cpv, slot, repo) {
+                if rule.values.is_empty() {
+                    accepted.push("~*");
+                } else {
+                    for v in &rule.values {
+                        accepted.push(v.as_str());
+                    }
+                }
+            }
+        }
+        // Stable use rules apply only when unstable keywords (~arch / ~* / **) are NOT accepted
+        // and the ebuild carries an explicit stable keyword matching an accepted arch.
+        let accepts_unstable = accepted.iter().any(|k| k.starts_with('~') || *k == "**");
+        if accepts_unstable {
+            return false;
+        }
+        pkg_keywords
+            .iter()
+            .any(|k| !k.starts_with('~') && !k.starts_with('-') && accepted.contains(&k.as_str()))
+    }
+
+    /// Returns true if `cpv` is excluded from binary package installation by `EMERGE_DEFAULT_OPTS`.
+    pub fn is_binpkg_excluded(&self, cpv: &Cpv, slot: &Slot, repo: Option<&str>) -> bool {
+        self.getbinpkg_exclude
+            .iter()
+            .any(|a| a.matches_pkg(cpv, slot, repo))
+    }
+
     /// Computes effective USE flags for a package following PMS Section 11.1 precedence:
-    /// `IUSE defaults` -> `make.defaults/make.conf` -> `profile package.use` ->
-    /// `user package.use` -> `use.force`/`package.use.force` -> `use.mask`/`package.use.mask`.
+    /// `IUSE defaults` -> `USE_EXPAND implicit clear` -> `make.defaults/make.conf` ->
+    /// `profile package.use` (+ `use.stable`) -> `user package.use` ->
+    /// `use.force` (+ `use.stable.force`) -> `use.mask` (+ `use.stable.mask`).
     pub fn effective_use(
         &self,
         cpv: &Cpv,
         slot: &Slot,
         repo: Option<&str>,
         iuse: &[CompactString],
+        keywords: &[CompactString],
     ) -> EffectiveUse {
+        let is_stable = self.is_stable_keyworded(cpv, slot, repo, keywords);
+
         // 1. Implicit IUSE + declared IUSE defaults (`+flag` enables by default)
         let mut declared = self.implicit_iuse.clone();
         let mut enabled = FxHashSet::default();
@@ -393,7 +460,13 @@ impl PortageConfig {
             }
         }
 
-        // 2. Global USE (already resolved across profile make.defaults + make.conf + USE_EXPAND + env)
+        // 2. Explicitly configured USE_EXPAND groups implicitly disable unlisted flags
+        //    (e.g. `L10N="en-US zh-CN"` disables `+l10n_af` defaults on packages).
+        for prefix in &self.defined_use_expand_prefixes {
+            enabled.retain(|f| !f.starts_with(prefix.as_str()));
+        }
+
+        // Apply resolved global USE (profile make.defaults + make.conf + USE_EXPAND + env)
         for f in &self.global_use_enabled {
             if declared.contains(f.as_str()) {
                 enabled.insert(f.clone());
@@ -419,10 +492,24 @@ impl PortageConfig {
             }
         };
 
-        // 3. Profile package.use
+        // 3. Profile package.use (+ EAPI 9 use.stable / package.use.stable)
+        if is_stable {
+            for f in &self.profile.use_stable {
+                if declared.contains(f.as_str()) {
+                    enabled.insert(f.clone());
+                }
+            }
+        }
         for rule in &self.profile.package_use {
             if rule.atom.matches_pkg(cpv, slot, repo) {
                 apply_tokens(&rule.values, &mut enabled);
+            }
+        }
+        if is_stable {
+            for rule in &self.profile.package_use_stable {
+                if rule.atom.matches_pkg(cpv, slot, repo) {
+                    apply_tokens(&rule.values, &mut enabled);
+                }
             }
         }
 
@@ -433,18 +520,27 @@ impl PortageConfig {
             }
         }
 
-        // 5. Profile use.force + package.use.force
+        // 5. Profile use.force + package.use.force (+ stable force when stable-keyworded)
         let mut forced = self.profile.use_force.clone();
-        for rule in &self.profile.package_use_force {
-            if rule.atom.matches_pkg(cpv, slot, repo) {
-                for v in &rule.values {
-                    if let Some(neg) = v.strip_prefix('-') {
-                        forced.remove(neg);
-                    } else {
-                        forced.insert(v.clone());
+        if is_stable {
+            forced.extend(self.profile.use_stable_force.iter().cloned());
+        }
+        let apply_rule_set = |rules: &[AtomRule], set: &mut FxHashSet<CompactString>| {
+            for rule in rules {
+                if rule.atom.matches_pkg(cpv, slot, repo) {
+                    for v in &rule.values {
+                        if let Some(neg) = v.strip_prefix('-') {
+                            set.remove(neg);
+                        } else {
+                            set.insert(v.clone());
+                        }
                     }
                 }
             }
+        };
+        apply_rule_set(&self.profile.package_use_force, &mut forced);
+        if is_stable {
+            apply_rule_set(&self.profile.package_use_stable_force, &mut forced);
         }
         for f in &forced {
             if declared.contains(f.as_str()) {
@@ -452,18 +548,14 @@ impl PortageConfig {
             }
         }
 
-        // 6. Profile use.mask + package.use.mask (mask overrides force per PMS)
+        // 6. Profile use.mask + package.use.mask (+ stable mask; mask overrides force per PMS)
         let mut masked = self.profile.use_mask.clone();
-        for rule in &self.profile.package_use_mask {
-            if rule.atom.matches_pkg(cpv, slot, repo) {
-                for v in &rule.values {
-                    if let Some(neg) = v.strip_prefix('-') {
-                        masked.remove(neg);
-                    } else {
-                        masked.insert(v.clone());
-                    }
-                }
-            }
+        if is_stable {
+            masked.extend(self.profile.use_stable_mask.iter().cloned());
+        }
+        apply_rule_set(&self.profile.package_use_mask, &mut masked);
+        if is_stable {
+            apply_rule_set(&self.profile.package_use_stable_mask, &mut masked);
         }
         for m in &masked {
             enabled.remove(m.as_str());
@@ -503,6 +595,34 @@ impl PortageConfig {
 fn path_under(path: &str, prefix: &str) -> bool {
     let prefix = prefix.trim_end_matches('/');
     path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+fn parse_binpkg_excludes(opts: &str) -> Vec<Atom> {
+    let mut out = Vec::new();
+    let mut tokens = opts.split_whitespace().peekable();
+    while let Some(tok) = tokens.next() {
+        let rest = tok
+            .strip_prefix("--usepkg-exclude=")
+            .or_else(|| tok.strip_prefix("--getbinpkg-exclude="));
+        if let Some(val) = rest {
+            for item in val.split_whitespace() {
+                if let Ok(a) = item.parse::<Atom>() {
+                    out.push(a);
+                }
+            }
+        } else if matches!(tok, "--usepkg-exclude" | "--getbinpkg-exclude") {
+            while let Some(&next) = tokens.peek() {
+                if next.starts_with('-') {
+                    break;
+                }
+                if let Ok(a) = next.parse::<Atom>() {
+                    out.push(a);
+                }
+                tokens.next();
+            }
+        }
+    }
+    out
 }
 
 fn parse_incremental_set(raw: &str) -> FxHashSet<CompactString> {

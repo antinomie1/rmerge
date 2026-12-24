@@ -94,9 +94,11 @@ pub struct InstalledPkg {
     pub rdepend: String,
     pub pdepend: String,
     pub bdepend: String,
+    pub idepend: String,
     pub depend: String,
     pub description: String,
     pub counter: u64,
+    pub build_id: Option<u64>,
     pub size: u64,
     pub build_time: u64,
     pub needed_elf2: Vec<String>,
@@ -298,6 +300,7 @@ fn read_vdb_entry(cpv: Cpv, vdb_dir: PathBuf) -> InstalledPkg {
         .map(CompactString::new)
         .collect();
     let counter = read_opt("COUNTER").parse().unwrap_or(0);
+    let build_id = read_opt("BUILD_ID").parse().ok();
     let size = read_opt("SIZE").parse().unwrap_or(0);
     let build_time = read_opt("BUILD_TIME").parse().unwrap_or(0);
     let needed_elf2 = fs::read_to_string(vdb_dir.join("NEEDED.ELF.2"))
@@ -320,9 +323,11 @@ fn read_vdb_entry(cpv: Cpv, vdb_dir: PathBuf) -> InstalledPkg {
         rdepend: read_opt("RDEPEND"),
         pdepend: read_opt("PDEPEND"),
         bdepend: read_opt("BDEPEND"),
+        idepend: read_opt("IDEPEND"),
         depend: read_opt("DEPEND"),
         description: read_opt("DESCRIPTION"),
         counter,
+        build_id,
         size,
         build_time,
         needed_elf2,

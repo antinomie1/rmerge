@@ -95,6 +95,10 @@ struct Cli {
     #[arg(short = 'b', long)]
     buildpkg: bool,
 
+    /// Prefer binary packages from configured binhosts (`-g`)
+    #[arg(short = 'g', long)]
+    getbinpkg: bool,
+
     /// Search package names (`-s`)
     #[arg(short = 's', long)]
     search: bool,
@@ -305,6 +309,7 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         empty_tree: cli.empty_tree,
         nodeps: cli.nodeps,
         onlydeps: cli.onlydeps,
+        getbinpkg: cli.getbinpkg,
     };
 
     let t_solve = Instant::now();
@@ -374,7 +379,8 @@ fn expand_cli_targets(
             }
             "@installed" => {
                 for pkg in &vdb.packages {
-                    if let Ok(a) = pkg.cpv.key().parse::<Atom>() {
+                    let slotted = format!("{}:{}", pkg.cpv.key(), pkg.slot.slot);
+                    if let Ok(a) = slotted.parse::<Atom>() {
                         out.push(a);
                     }
                 }
