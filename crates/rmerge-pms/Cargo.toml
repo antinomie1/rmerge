@@ -1,0 +1,15 @@
+[package]
+name = "rmerge-pms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room Gentoo PMS (EAPI 0-9) data models and zero-copy parsers"
+
+[lints]
+workspace = true
+
+[dependencies]
+compact_str.workspace = true
+memchr.workspace = true
+rkyv.workspace = true
+thiserror.workspace = true

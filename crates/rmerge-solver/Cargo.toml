@@ -1,0 +1,22 @@
+[package]
+name = "rmerge-solver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-speed Gentoo dependency solver built on astral-pubgrub"
+
+[lints]
+workspace = true
+
+[dependencies]
+astral-pubgrub.workspace = true
+compact_str.workspace = true
+indexmap.workspace = true
+rmerge-config.workspace = true
+rmerge-pms.workspace = true
+rmerge-repo.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

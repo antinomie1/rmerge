@@ -1,0 +1,196 @@
+#![doc = "High-speed Gentoo dependency solver powered by `astral-pubgrub`."]
+
+pub mod depclean;
+pub mod graph;
+pub mod provider;
+
+use std::fmt;
+
+use compact_str::CompactString;
+use rmerge_config::{EffectiveUse, PortageConfig};
+use rmerge_pms::{Atom, Cpv, Slot};
+use rmerge_repo::{EbuildRecord, InstalledPkg, RepoIndex, Vdb};
+use rustc_hash::FxHashSet;
+use thiserror::Error;
+
+pub use depclean::{DepcleanPlan, compute_depclean};
+
+#[derive(Debug, Error)]
+pub enum SolverError {
+    #[error("package not found: {0}")]
+    PackageNotFound(String),
+    #[error("ambiguous short package name '{name}'; matches: {matches}")]
+    AmbiguousPackage { name: String, matches: String },
+    #[error("all matching versions of {atom} are masked or missing keywords")]
+    AllMasked {
+        atom: String,
+        suggestions: Vec<UnmaskSuggestion>,
+    },
+    #[error("dependency conflict:\n{0}")]
+    Conflict(String),
+    #[error("REQUIRED_USE unsatisfied for {cpv}: {expr}")]
+    RequiredUseUnsatisfied { cpv: String, expr: String },
+    #[error("internal solver error: {0}")]
+    Internal(String),
+}
+
+/// Suggested configuration change when a package is blocked by keywords/mask/USE.
+#[derive(Debug, Clone)]
+pub struct UnmaskSuggestion {
+    pub kind: SuggestionKind,
+    pub cpv: Cpv,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestionKind {
+    Keyword,
+    Mask,
+    UseFlag,
+}
+
+/// Options controlling dependency resolution behavior (aligned with `emerge` flags).
+#[derive(Debug, Clone, Default)]
+pub struct SolveOptions {
+    pub update: bool,
+    pub deep: bool,
+    pub newuse: bool,
+    pub changed_use: bool,
+    pub with_bdeps: bool,
+    pub empty_tree: bool,
+    pub nodeps: bool,
+    pub onlydeps: bool,
+}
+
+/// Classification of a planned merge operation (mirrors Portage `[ebuild  N/U/R/NS ]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    New,
+    NewSlot,
+    Upgrade,
+    Downgrade,
+    Reinstall,
+}
+
+impl ActionKind {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::New => "N",
+            Self::NewSlot => "NS",
+            Self::Upgrade => "U",
+            Self::Downgrade => "UD",
+            Self::Reinstall => "R",
+        }
+    }
+}
+
+/// Single package step in the topologically ordered merge plan.
+#[derive(Debug, Clone)]
+pub struct PlannedAction {
+    pub cpv: Cpv,
+    pub repo: CompactString,
+    pub slot: Slot,
+    pub kind: ActionKind,
+    pub replacing: Option<Cpv>,
+    pub use_state: EffectiveUse,
+    pub iuse: Vec<CompactString>,
+    pub old_use: Option<FxHashSet<CompactString>>,
+    pub is_binpkg: bool,
+    pub build_deps: Vec<Cpv>,
+}
+
+/// Complete resolved installation plan.
+#[derive(Debug, Clone, Default)]
+pub struct MergePlan {
+    pub actions: Vec<PlannedAction>,
+    pub blockers: Vec<Atom>,
+    pub total_packages: usize,
+    pub new_count: usize,
+    pub upgrade_count: usize,
+    pub reinstall_count: usize,
+}
+
+impl fmt::Display for ActionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+/// Resolves a list of target atoms against `index`, `vdb`, and `config` using `astral-pubgrub`.
+pub fn resolve(
+    targets: &[Atom],
+    config: &PortageConfig,
+    index: &RepoIndex,
+    vdb: &Vdb,
+    opts: &SolveOptions,
+) -> Result<MergePlan, SolverError> {
+    if targets.is_empty() {
+        return Ok(MergePlan::default());
+    }
+
+    let provider = provider::GentooProvider::new(targets, config, index, vdb, opts)?;
+    let solution = provider.solve()?;
+    Ok(graph::build_merge_plan(
+        &solution, &provider, targets, config, vdb, opts,
+    ))
+}
+
+/// Resolves a user CLI target string (full atom, `cat/pkg`, or bare `pkg` name) into an `Atom`.
+pub fn parse_user_target(input: &str, index: &RepoIndex) -> Result<Atom, SolverError> {
+    if input.contains('/') {
+        return input
+            .parse::<Atom>()
+            .map_err(|_| SolverError::PackageNotFound(input.to_owned()));
+    }
+    let matches = index.resolve_short_name(input);
+    match matches {
+        [] => Err(SolverError::PackageNotFound(input.to_owned())),
+        [only] => only
+            .parse::<Atom>()
+            .map_err(|_| SolverError::PackageNotFound(input.to_owned())),
+        many => Err(SolverError::AmbiguousPackage {
+            name: input.to_owned(),
+            matches: many
+                .iter()
+                .map(CompactString::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+        }),
+    }
+}
+
+/// Checks if a package's effective USE differs from its installed VDB USE flags.
+pub(crate) fn use_flags_changed(
+    record: &EbuildRecord,
+    eff: &EffectiveUse,
+    installed: &InstalledPkg,
+    newuse: bool,
+) -> bool {
+    let cur_iuse: FxHashSet<&str> = record
+        .meta
+        .iuse
+        .iter()
+        .map(|f| f.trim_start_matches(['+', '-']))
+        .collect();
+    let old_iuse: FxHashSet<&str> = installed
+        .iuse
+        .iter()
+        .map(|f| f.trim_start_matches(['+', '-']))
+        .collect();
+
+    if newuse && cur_iuse != old_iuse {
+        return true;
+    }
+
+    for flag in &cur_iuse {
+        if !newuse && !old_iuse.contains(flag) {
+            continue;
+        }
+        let now_on = eff.enabled.contains(*flag);
+        let was_on = installed.use_flags.contains(*flag);
+        if now_on != was_on {
+            return true;
+        }
+    }
+    false
+}

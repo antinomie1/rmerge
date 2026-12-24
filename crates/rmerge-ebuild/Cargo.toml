@@ -1,0 +1,21 @@
+[package]
+name = "rmerge-ebuild"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room BSD-2-Clause ebuild runner, Unix socket IPC, and Linux Landlock/namespace sandbox"
+
+[lints]
+workspace = true
+
+[dependencies]
+bzip2.workspace = true
+compact_str.workspace = true
+landlock.workspace = true
+rmerge-config.workspace = true
+rmerge-pms.workspace = true
+rmerge-repo.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

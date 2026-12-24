@@ -1,0 +1,95 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rmerge-pms",
+    "crates/rmerge-config",
+    "crates/rmerge-repo",
+    "crates/rmerge-solver",
+    "crates/rmerge-ebuild",
+    "crates/rmerge-merge",
+    "crates/rmerge-fetch",
+    "crates/rmerge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "BSD-2-Clause"
+description = "High-performance, Portage-compatible Gentoo package manager in Rust"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+
+[workspace.dependencies]
+# Internal crates
+rmerge-pms = { path = "crates/rmerge-pms" }
+rmerge-config = { path = "crates/rmerge-config" }
+rmerge-repo = { path = "crates/rmerge-repo" }
+rmerge-solver = { path = "crates/rmerge-solver" }
+rmerge-ebuild = { path = "crates/rmerge-ebuild" }
+rmerge-merge = { path = "crates/rmerge-merge" }
+rmerge-fetch = { path = "crates/rmerge-fetch" }
+
+# Parsing & core structures
+memchr = "2.8"
+compact_str = { version = "0.10", features = ["rkyv"] }
+rustc-hash = "2.1"
+indexmap = "2.13"
+
+# Parallelism & zero-copy cache
+rayon = "1.12"
+rkyv = { version = "0.8", features = ["bytecheck"] }
+
+# Solver
+astral-pubgrub = "0.7"
+
+# Compression & archives
+tar = "0.4"
+zstd = "0.14"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
+
+# Hashing
+blake2 = "0.11"
+sha2 = "0.11"
+md-5 = "0.11"
+hex = "0.4"
+
+# Networking
+ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip"] }
+
+# Linux system, sandbox & ELF
+rustix = { version = "1.1", features = ["fs"] }
+landlock = "0.4"
+goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd"] }
+
+# CLI & errors
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+owo-colors = { version = "4.4", features = ["supports-colors"] }
+indicatif = "0.18"
+thiserror = "2.0"
+
+# Testing
+tempfile = "3.20"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

@@ -1,0 +1,31 @@
+[package]
+name = "rmerge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fast, memory-safe, Portage-compatible Gentoo package manager CLI"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rmerge"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+compact_str.workspace = true
+indicatif.workspace = true
+owo-colors.workspace = true
+rmerge-config.workspace = true
+rmerge-ebuild.workspace = true
+rmerge-fetch.workspace = true
+rmerge-merge.workspace = true
+rmerge-pms.workspace = true
+rmerge-repo.workspace = true
+rmerge-solver.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

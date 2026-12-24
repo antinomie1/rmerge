@@ -1,0 +1,356 @@
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use compact_str::CompactString;
+use owo_colors::{OwoColorize, Stream, Style};
+use rmerge_config::PortageConfig;
+use rmerge_repo::{EbuildRecord, RepoIndex, Vdb};
+use rmerge_solver::{
+    ActionKind, DepcleanPlan, MergePlan, PlannedAction, SuggestionKind, UnmaskSuggestion,
+};
+
+use crate::i18n::{Lang, Text};
+
+/// Writes a line to stdout, exiting cleanly without panicking on `BrokenPipe` (e.g. `| head`).
+fn out_line(line: &str) {
+    let mut out = io::stdout().lock();
+    if let Err(e) = writeln!(out, "{line}")
+        && e.kind() == io::ErrorKind::BrokenPipe
+    {
+        std::process::exit(0);
+    }
+}
+
+fn styled_out(text: &str, style: Style) -> String {
+    format!(
+        "{}",
+        text.if_supports_color(Stream::Stdout, |t| t.style(style))
+    )
+}
+
+fn styled_err(text: &str, style: Style) -> String {
+    format!(
+        "{}",
+        text.if_supports_color(Stream::Stderr, |t| t.style(style))
+    )
+}
+
+/// Renders a clean, modern horizontal section title.
+pub fn print_section(title: &str) {
+    out_line(&format!(
+        "\n{} {}",
+        styled_out("==", Style::new().cyan().bold()),
+        styled_out(title, Style::new().bold())
+    ));
+}
+
+/// Renders an error banner cleanly to stderr.
+pub fn print_error(t: Text, msg: &str) {
+    eprintln!(
+        "{}: {msg}",
+        styled_err(t.error_label(), Style::new().red().bold())
+    );
+}
+
+/// Renders the resolved merge plan in a modern, aligned Portage-familiar format.
+pub fn print_merge_plan(plan: &MergePlan, elapsed_ms: f64, verbose: bool, t: Text) {
+    if plan.actions.is_empty() {
+        out_line(&styled_out(t.nothing_to_merge(), Style::new().green()));
+        return;
+    }
+
+    print_section(t.header_plan());
+
+    for action in &plan.actions {
+        print_action_row(action, verbose);
+    }
+
+    for b in &plan.blockers {
+        out_line(&format!(
+            "  {} {b}",
+            styled_out("[B]", Style::new().red().bold())
+        ));
+    }
+
+    out_line("");
+    let summary = t.format_summary(
+        plan.total_packages,
+        plan.new_count,
+        plan.upgrade_count,
+        plan.reinstall_count,
+        elapsed_ms,
+    );
+    out_line(&format!(
+        "  {}",
+        styled_out(&summary, Style::new().dimmed())
+    ));
+}
+
+fn print_action_row(action: &PlannedAction, verbose: bool) {
+    let badge = match action.kind {
+        ActionKind::New => styled_out("[N ]", Style::new().green().bold()),
+        ActionKind::NewSlot => styled_out("[NS]", Style::new().green().bold()),
+        ActionKind::Upgrade => styled_out("[U ]", Style::new().cyan().bold()),
+        ActionKind::Downgrade => styled_out("[UD]", Style::new().yellow().bold()),
+        ActionKind::Reinstall => styled_out("[R ]", Style::new().blue().bold()),
+    };
+
+    let src_tag = styled_out(
+        if action.is_binpkg { "bin" } else { "src" },
+        Style::new().dimmed(),
+    );
+    let slot_suffix = if action.slot.slot == "0" && action.slot.subslot.is_none() {
+        String::new()
+    } else {
+        styled_out(&format!(":{}", action.slot), Style::new().magenta())
+    };
+
+    let cat_slash = styled_out(&format!("{}/", action.cpv.category), Style::new().dimmed());
+    let pv_bold = styled_out(
+        &format!("{}-{}", action.cpv.package, action.cpv.version),
+        Style::new().bold(),
+    );
+    let repo_tag = styled_out(&format!("::{}", action.repo), Style::new().dimmed());
+
+    out_line(&format!(
+        "  {badge} {src_tag} {cat_slash}{pv_bold}{slot_suffix}  {repo_tag}"
+    ));
+
+    if let Some(old) = &action.replacing
+        && old.version != action.cpv.version
+    {
+        let diff = format!("[{} -> {}]", old.version, action.cpv.version);
+        out_line(&format!(
+            "          {}",
+            styled_out(&diff, Style::new().dimmed())
+        ));
+    }
+
+    if verbose && !action.iuse.is_empty() {
+        let mut flags: Vec<&str> = action
+            .iuse
+            .iter()
+            .map(|f| f.trim_start_matches(['+', '-']))
+            .collect();
+        flags.sort_unstable();
+        flags.dedup();
+        flags.sort_by_key(|flag| {
+            let on = action.use_state.is_enabled(flag);
+            let changed = action
+                .old_use
+                .as_ref()
+                .is_some_and(|old| old.contains(*flag) != on);
+            (!changed, !on, *flag)
+        });
+
+        let total_flags = flags.len();
+        let mut rendered: Vec<String> = flags
+            .into_iter()
+            .take(20)
+            .map(|flag| {
+                let on = action.use_state.is_enabled(flag);
+                let changed = action
+                    .old_use
+                    .as_ref()
+                    .is_some_and(|old| old.contains(flag) != on);
+                let star = if changed { "*" } else { "" };
+                if on {
+                    styled_out(&format!("{flag}{star}"), Style::new().red())
+                } else {
+                    styled_out(&format!("-{flag}{star}"), Style::new().blue())
+                }
+            })
+            .collect();
+        if total_flags > 20 {
+            rendered.push(styled_out(
+                &format!("(+{})", total_flags - 20),
+                Style::new().dimmed(),
+            ));
+        }
+
+        if !rendered.is_empty() {
+            out_line(&format!("          USE=\"{}\"", rendered.join(" ")));
+        }
+    }
+}
+
+/// Prompts the user for `[Y/n]` confirmation.
+pub fn prompt_confirm(t: Text) -> bool {
+    print!(
+        "\n{}",
+        styled_out(t.ask_confirm(), Style::new().yellow().bold())
+    );
+    let _ = io::stdout().flush();
+    let mut input = String::new();
+    if io::stdin().read_line(&mut input).is_err() {
+        return false;
+    }
+    let ans = input.trim().to_ascii_lowercase();
+    ans.is_empty() || ans == "y" || ans == "yes"
+}
+
+/// Prints search results with installed version status and package description.
+pub fn print_search_results(hits: &[&EbuildRecord], vdb: &Vdb, t: Text) {
+    if hits.is_empty() {
+        out_line(t.search_empty());
+        return;
+    }
+    print_section(t.search_header());
+    for rec in hits {
+        let key = rec.cpv.key();
+        let inst_ver = vdb
+            .installed_for(&key)
+            .map(|p| p.cpv.version.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let inst_badge = if inst_ver.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " [{} {}]",
+                styled_out(t.installed_tag(), Style::new().green()),
+                styled_out(&inst_ver, Style::new().green().bold())
+            )
+        };
+
+        out_line(&format!(
+            "  {} {} {}{}",
+            styled_out("*", Style::new().green().bold()),
+            styled_out(&key, Style::new().bold()),
+            styled_out(&rec.cpv.version.to_string(), Style::new().cyan()),
+            inst_badge
+        ));
+        if !rec.meta.description.is_empty() {
+            out_line(&format!(
+                "    {}",
+                styled_out(&rec.meta.description, Style::new().dimmed())
+            ));
+        }
+    }
+    out_line("");
+}
+
+/// Prints system & Portage configuration overview (`rmerge --info`).
+pub fn print_info(config: &PortageConfig, index: &RepoIndex, vdb: &Vdb, t: Text) {
+    print_section(t.info_header());
+    let rows: &[(&str, String)] = &[
+        ("rmerge", env!("CARGO_PKG_VERSION").to_owned()),
+        ("ROOT", config.paths.root.display().to_string()),
+        (
+            "CONFIG_ROOT",
+            config.paths.config_root.display().to_string(),
+        ),
+        ("DISTDIR", config.distdir.display().to_string()),
+        ("PKGDIR", config.pkgdir.display().to_string()),
+        ("PORTAGE_TMPDIR", config.tmpdir.display().to_string()),
+        (
+            "ACCEPT_KEYWORDS",
+            config
+                .accept_keywords
+                .iter()
+                .map(CompactString::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        ("CFLAGS", config.var("CFLAGS").unwrap_or("").to_owned()),
+        ("MAKEOPTS", config.var("MAKEOPTS").unwrap_or("").to_owned()),
+        (
+            "Repositories",
+            config
+                .repos
+                .repos
+                .values()
+                .map(|r| format!("{} ({})", r.name, r.location.display()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        (
+            "Indexed / VDB",
+            format!(
+                "{} ebuilds ({} pkgs) / {} installed",
+                index.len(),
+                index.package_count(),
+                vdb.len()
+            ),
+        ),
+    ];
+
+    for (k, v) in rows {
+        let label = format!("{k:<18}");
+        out_line(&format!(
+            "  {} {v}",
+            styled_out(&label, Style::new().cyan().bold())
+        ));
+    }
+    out_line("");
+}
+
+pub fn print_depclean(plan: &DepcleanPlan, t: Text) {
+    if plan.removable.is_empty() {
+        out_line(&styled_out(t.depclean_empty(), Style::new().green()));
+        return;
+    }
+    print_section(t.depclean_header());
+    for cpv in &plan.removable {
+        out_line(&format!(
+            "  {} {cpv}",
+            styled_out("[-]", Style::new().red().bold())
+        ));
+    }
+    let summary = match t.lang {
+        Lang::EnUs => format!(
+            "Removable: {} | Protected: {}",
+            plan.removable.len(),
+            plan.protected_count
+        ),
+        Lang::ZhCn => format!(
+            "可清理：{} 个 | 受保护：{} 个",
+            plan.removable.len(),
+            plan.protected_count
+        ),
+    };
+    out_line(&format!(
+        "\n  {}\n",
+        styled_out(&summary, Style::new().dimmed())
+    ));
+}
+
+pub fn print_unmask_suggestions(suggestions: &[UnmaskSuggestion], t: Text) {
+    if suggestions.is_empty() {
+        return;
+    }
+    eprintln!(
+        "\n{}",
+        styled_err(t.unmask_hint_header(), Style::new().yellow().bold())
+    );
+    for s in suggestions {
+        let file = match s.kind {
+            SuggestionKind::Keyword => "/etc/portage/package.accept_keywords",
+            SuggestionKind::Mask => "/etc/portage/package.unmask",
+            SuggestionKind::UseFlag => "/etc/portage/package.use",
+        };
+        eprintln!("  {file}: {}", s.detail);
+    }
+}
+
+pub fn print_post_merge_notices(protected: &[PathBuf], preserved: &[PathBuf], t: Text) {
+    if !protected.is_empty() {
+        out_line(&format!(
+            "\n{}",
+            styled_out(t.config_protect_notice(), Style::new().yellow().bold())
+        ));
+        for p in protected {
+            out_line(&format!("  * {}", p.display()));
+        }
+    }
+    if !preserved.is_empty() {
+        out_line(&format!(
+            "\n{}",
+            styled_out(t.preserved_libs_notice(), Style::new().yellow().bold())
+        ));
+        for p in preserved {
+            out_line(&format!("  * {}", p.display()));
+        }
+    }
+}

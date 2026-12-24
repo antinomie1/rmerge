@@ -1,0 +1,32 @@
+[package]
+name = "rmerge-repo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified Gentoo ebuild index, VDB, GPKG/XPAK binpkg, crypto, and Portage locking"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake2.workspace = true
+bzip2.workspace = true
+compact_str.workspace = true
+flate2.workspace = true
+hex.workspace = true
+indexmap.workspace = true
+lzma-rust2.workspace = true
+md-5.workspace = true
+rayon.workspace = true
+rkyv.workspace = true
+rmerge-config.workspace = true
+rmerge-pms.workspace = true
+rustc-hash.workspace = true
+rustix.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

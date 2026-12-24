@@ -1,0 +1,17 @@
+[package]
+name = "rmerge-fetch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Parallel distfile downloader, Manifest verifier, and repository synchronization"
+
+[lints]
+workspace = true
+
+[dependencies]
+rayon.workspace = true
+rmerge-config.workspace = true
+rmerge-pms.workspace = true
+rmerge-repo.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

@@ -1,0 +1,187 @@
+use rmerge_config::{PortageConfig, PortagePaths};
+use rmerge_pms::{Atom, Cpv, Eapi, Md5Cache, Slot};
+use rmerge_repo::{EbuildRecord, InstalledPkg, RepoIndex, Vdb, WorldFile};
+use rmerge_solver::{ActionKind, SolveOptions, compute_depclean, resolve};
+use rustc_hash::FxHashSet;
+use std::path::PathBuf;
+use tempfile::tempdir;
+
+fn make_record(
+    cpv_str: &str,
+    slot: &str,
+    rdepend: &str,
+    iuse: &[&str],
+    required_use: &str,
+) -> EbuildRecord {
+    EbuildRecord {
+        repo: "gentoo".into(),
+        cpv: cpv_str.parse::<Cpv>().unwrap(),
+        meta: Md5Cache {
+            eapi: Eapi::Eapi8,
+            slot: slot.parse::<Slot>().unwrap(),
+            keywords: vec!["amd64".into()],
+            iuse: iuse.iter().map(|&s| s.into()).collect(),
+            rdepend: rdepend.to_owned(),
+            required_use: required_use.to_owned(),
+            ..Md5Cache::default()
+        },
+    }
+}
+
+fn empty_config() -> (tempfile::TempDir, PortageConfig) {
+    let dir = tempdir().unwrap();
+    let cfg = PortageConfig::load(PortagePaths::new(dir.path(), dir.path())).unwrap();
+    (dir, cfg)
+}
+
+#[test]
+fn pubgrub_solves_transitive_and_multi_slot() {
+    let (_dir, cfg) = empty_config();
+    let records = vec![
+        make_record("dev-libs/liba-1.0", "0", "", &[], ""),
+        make_record("dev-libs/liba-2.0", "0", "", &[], ""),
+        make_record("dev-lang/py-3.12.1", "3.12", "", &[], ""),
+        make_record("dev-lang/py-3.13.0", "3.13", "", &[], ""),
+        make_record(
+            "app-misc/tool-1.0",
+            "0",
+            "<dev-libs/liba-2.0 dev-lang/py:3.12 dev-lang/py:3.13",
+            &[],
+            "",
+        ),
+    ];
+    let index = RepoIndex::from_records(records, &cfg);
+    let vdb = Vdb::default();
+    let targets = vec!["app-misc/tool".parse::<Atom>().unwrap()];
+
+    let plan = resolve(&targets, &cfg, &index, &vdb, &SolveOptions::default()).unwrap();
+    assert_eq!(plan.actions.len(), 4);
+    // Dependencies must come before `app-misc/tool-1.0`
+    assert_eq!(
+        plan.actions.last().unwrap().cpv.to_string(),
+        "app-misc/tool-1.0"
+    );
+    assert!(
+        plan.actions
+            .iter()
+            .any(|a| a.cpv.to_string() == "dev-libs/liba-1.0")
+    );
+    assert!(
+        plan.actions
+            .iter()
+            .any(|a| a.cpv.to_string() == "dev-lang/py-3.12.1")
+    );
+    assert!(
+        plan.actions
+            .iter()
+            .any(|a| a.cpv.to_string() == "dev-lang/py-3.13.0")
+    );
+    assert!(plan.actions.iter().all(|a| a.kind == ActionKind::New));
+}
+
+#[test]
+fn pubgrub_reports_unsatisfiable_version_conflict() {
+    let (_dir, cfg) = empty_config();
+    let records = vec![
+        make_record("dev-libs/foo-1.0", "0", "", &[], ""),
+        make_record("dev-libs/foo-2.0", "0", "", &[], ""),
+        make_record("app-misc/a-1.0", "0", "<dev-libs/foo-2.0", &[], ""),
+        make_record("app-misc/b-1.0", "0", ">=dev-libs/foo-2.0", &[], ""),
+    ];
+    let index = RepoIndex::from_records(records, &cfg);
+    let vdb = Vdb::default();
+    let targets = vec![
+        "app-misc/a".parse::<Atom>().unwrap(),
+        "app-misc/b".parse::<Atom>().unwrap(),
+    ];
+
+    let err = resolve(&targets, &cfg, &index, &vdb, &SolveOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("dependency conflict"));
+}
+
+#[test]
+fn pubgrub_respects_required_use_and_depclean() {
+    let (_dir, cfg) = empty_config();
+    let records = vec![
+        make_record("app-misc/strict-1.0", "0", "", &["+a", "+b"], "^^ ( a b )"),
+        make_record("app-misc/strict-2.0", "0", "", &["+a", "b"], "^^ ( a b )"),
+    ];
+    let index = RepoIndex::from_records(records, &cfg);
+    let vdb = Vdb::default();
+    let targets = vec!["app-misc/strict".parse::<Atom>().unwrap()];
+
+    // Version 2.0 satisfies `^^ ( a b )` while 1.0 violates it.
+    let plan = resolve(&targets, &cfg, &index, &vdb, &SolveOptions::default()).unwrap();
+    assert_eq!(plan.actions.len(), 1);
+    assert_eq!(plan.actions[0].cpv.to_string(), "app-misc/strict-2.0");
+
+    // Verify depclean marks orphan packages as removable while keeping world + deps.
+    let inst_vdb = Vdb::from_packages(vec![
+        InstalledPkg {
+            cpv: "app-misc/root-1.0".parse().unwrap(),
+            eapi: Eapi::Eapi8,
+            slot: Slot::default(),
+            repository: "gentoo".into(),
+            use_flags: FxHashSet::default(),
+            iuse: Vec::new(),
+            rdepend: "dev-libs/kept".to_owned(),
+            pdepend: String::new(),
+            bdepend: String::new(),
+            depend: String::new(),
+            description: String::new(),
+            counter: 1,
+            size: 10,
+            build_time: 0,
+            needed_elf2: Vec::new(),
+            provides: String::new(),
+            requires: String::new(),
+            vdb_dir: PathBuf::new(),
+        },
+        InstalledPkg {
+            cpv: "dev-libs/kept-1.0".parse().unwrap(),
+            eapi: Eapi::Eapi8,
+            slot: Slot::default(),
+            repository: "gentoo".into(),
+            use_flags: FxHashSet::default(),
+            iuse: Vec::new(),
+            rdepend: String::new(),
+            pdepend: String::new(),
+            bdepend: String::new(),
+            depend: String::new(),
+            description: String::new(),
+            counter: 2,
+            size: 10,
+            build_time: 0,
+            needed_elf2: Vec::new(),
+            provides: String::new(),
+            requires: String::new(),
+            vdb_dir: PathBuf::new(),
+        },
+        InstalledPkg {
+            cpv: "dev-libs/orphan-1.0".parse().unwrap(),
+            eapi: Eapi::Eapi8,
+            slot: Slot::default(),
+            repository: "gentoo".into(),
+            use_flags: FxHashSet::default(),
+            iuse: Vec::new(),
+            rdepend: String::new(),
+            pdepend: String::new(),
+            bdepend: String::new(),
+            depend: String::new(),
+            description: String::new(),
+            counter: 3,
+            size: 10,
+            build_time: 0,
+            needed_elf2: Vec::new(),
+            provides: String::new(),
+            requires: String::new(),
+            vdb_dir: PathBuf::new(),
+        },
+    ]);
+    let mut world = WorldFile::default();
+    world.add("app-misc/root");
+    let clean = compute_depclean(&cfg, &inst_vdb, &world);
+    assert_eq!(clean.protected_count, 2);
+    assert_eq!(clean.removable.len(), 1);
+    assert_eq!(clean.removable[0].to_string(), "dev-libs/orphan-1.0");
+}

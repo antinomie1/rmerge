@@ -1,0 +1,520 @@
+#![doc = "Portage `/etc/portage` configuration and Gentoo profile inheritance loader."]
+
+pub mod profile;
+pub mod repos_conf;
+pub mod shell_vars;
+pub mod user_rules;
+
+use std::path::{Path, PathBuf};
+
+use compact_str::CompactString;
+use indexmap::IndexMap;
+use rmerge_pms::{Atom, Cpv, Slot};
+use rustc_hash::{FxHashMap, FxHashSet};
+use thiserror::Error;
+
+pub use profile::ProfileStack;
+pub use repos_conf::{BinRepoConfig, RepoConfig, ReposConfig};
+pub use user_rules::{AtomRule, UserRules};
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("profile error: {0}")]
+    Profile(String),
+    #[error("parse error in {path}: {msg}")]
+    Parse { path: PathBuf, msg: String },
+}
+
+/// Standard Portage filesystem locations rooted at `root` and `config_root`.
+#[derive(Debug, Clone)]
+pub struct PortagePaths {
+    pub root: PathBuf,
+    pub config_root: PathBuf,
+}
+
+impl Default for PortagePaths {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::from("/"),
+            config_root: PathBuf::from("/"),
+        }
+    }
+}
+
+impl PortagePaths {
+    pub fn new(root: impl Into<PathBuf>, config_root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            config_root: config_root.into(),
+        }
+    }
+
+    pub fn etc_portage(&self) -> PathBuf {
+        self.config_root.join("etc/portage")
+    }
+
+    pub fn vdb_dir(&self) -> PathBuf {
+        self.root.join("var/db/pkg")
+    }
+
+    pub fn world_file(&self) -> PathBuf {
+        self.root.join("var/lib/portage/world")
+    }
+
+    pub fn world_sets_file(&self) -> PathBuf {
+        self.root.join("var/lib/portage/world_sets")
+    }
+
+    pub fn preserved_libs_file(&self) -> PathBuf {
+        self.root.join("var/lib/portage/preserved_libs_registry")
+    }
+
+    pub fn rmerge_cache_dir(&self) -> PathBuf {
+        self.root.join("var/cache/rmerge")
+    }
+}
+
+/// Effective USE flag evaluation result for a specific package.
+#[derive(Debug, Clone, Default)]
+pub struct EffectiveUse {
+    pub enabled: FxHashSet<CompactString>,
+    pub forced: FxHashSet<CompactString>,
+    pub masked: FxHashSet<CompactString>,
+}
+
+impl EffectiveUse {
+    pub fn is_enabled(&self, flag: &str) -> bool {
+        self.enabled.contains(flag)
+    }
+}
+
+/// Resolved Portage configuration combining profile hierarchy, `make.conf`, `repos.conf`,
+/// and `/etc/portage/package.*` overrides.
+#[derive(Debug, Clone)]
+pub struct PortageConfig {
+    pub paths: PortagePaths,
+    pub repos: ReposConfig,
+    pub binrepos: IndexMap<CompactString, BinRepoConfig>,
+    pub profile: ProfileStack,
+    pub vars: FxHashMap<String, String>,
+    pub rules: UserRules,
+    pub global_use_enabled: FxHashSet<CompactString>,
+    pub global_use_disabled: FxHashSet<CompactString>,
+    pub implicit_iuse: FxHashSet<CompactString>,
+    pub accept_keywords: Vec<CompactString>,
+    pub features: FxHashSet<CompactString>,
+    pub config_protect: Vec<String>,
+    pub config_protect_mask: Vec<String>,
+    pub distdir: PathBuf,
+    pub pkgdir: PathBuf,
+    pub tmpdir: PathBuf,
+}
+
+impl PortageConfig {
+    /// Loads full Portage configuration from `paths`.
+    pub fn load(paths: PortagePaths) -> Result<Self, ConfigError> {
+        let repos = ReposConfig::load(&paths)?;
+        let binrepos = repos_conf::load_binrepos(&paths)?;
+        let profile = ProfileStack::load(&paths, &repos)?;
+
+        // Start from profile make.defaults, then layer /etc/portage/make.conf incrementally.
+        let mut vars = profile.vars.clone();
+        let make_conf = paths.etc_portage().join("make.conf");
+        if make_conf.is_file() {
+            shell_vars::load_profile_defaults_into(&make_conf, &mut vars)?;
+        } else {
+            let legacy = paths.config_root.join("etc/make.conf");
+            if legacy.is_file() {
+                shell_vars::load_profile_defaults_into(&legacy, &mut vars)?;
+            }
+        }
+
+        // Apply incremental USE/ACCEPT_KEYWORDS/FEATURES from environment if set.
+        for key in [
+            "USE",
+            "ACCEPT_KEYWORDS",
+            "FEATURES",
+            "MAKEOPTS",
+            "DISTDIR",
+            "PKGDIR",
+            "PORTAGE_TMPDIR",
+        ] {
+            if let Ok(env_val) = std::env::var(key) {
+                if matches!(key, "USE" | "ACCEPT_KEYWORDS" | "FEATURES") {
+                    let prev = vars.get(key).cloned().unwrap_or_default();
+                    vars.insert(key.to_owned(), format!("{prev} {env_val}"));
+                } else {
+                    vars.insert(key.to_owned(), env_val);
+                }
+            }
+        }
+
+        let rules = UserRules::load(&paths.etc_portage())?;
+
+        // Resolve incremental global USE (consuming `-*` only at global scope, never wiping IUSE +defaults).
+        let mut global_use_enabled = FxHashSet::default();
+        let mut global_use_disabled = FxHashSet::default();
+        let raw_global_use = vars.get("USE").map_or("", String::as_str);
+        for tok in raw_global_use.split_whitespace() {
+            if tok == "-*" {
+                global_use_enabled.clear();
+                global_use_disabled.clear();
+            } else if let Some(neg) = tok.strip_prefix('-') {
+                let c = CompactString::new(neg);
+                global_use_enabled.remove(&c);
+                global_use_disabled.insert(c);
+            } else {
+                let c = CompactString::new(tok);
+                global_use_disabled.remove(&c);
+                global_use_enabled.insert(c);
+            }
+        }
+
+        // Expand USE_EXPAND variables (e.g. PYTHON_TARGETS, ABI_X86, KERNEL, ELIBC).
+        let mut implicit_iuse = FxHashSet::default();
+        if let Some(arch) = vars.get("ARCH") {
+            let a = CompactString::new(arch.trim());
+            if !a.is_empty() {
+                implicit_iuse.insert(a.clone());
+                global_use_enabled.insert(a);
+            }
+        }
+        if let Some(imp) = vars.get("IUSE_IMPLICIT") {
+            for f in imp.split_whitespace() {
+                implicit_iuse.insert(CompactString::new(f));
+            }
+        }
+        if let Some(expand_list) = vars.get("USE_EXPAND") {
+            let implicit_expands: FxHashSet<&str> = vars
+                .get("USE_EXPAND_IMPLICIT")
+                .map(|s| s.split_whitespace().collect())
+                .unwrap_or_default();
+            for var_name in expand_list.split_whitespace() {
+                if let Some(vals) = vars.get(var_name) {
+                    let prefix = var_name.to_ascii_lowercase();
+                    let is_imp = implicit_expands.contains(var_name);
+                    for v in vals.split_whitespace() {
+                        if let Some(neg) = v.strip_prefix('-') {
+                            let flag = CompactString::from(format!("{prefix}_{neg}"));
+                            global_use_enabled.remove(&flag);
+                            global_use_disabled.insert(flag);
+                        } else {
+                            let flag = CompactString::from(format!("{prefix}_{v}"));
+                            global_use_disabled.remove(&flag);
+                            global_use_enabled.insert(flag.clone());
+                            if is_imp {
+                                implicit_iuse.insert(flag);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let accept_keywords = vars.get("ACCEPT_KEYWORDS").map_or_else(
+            || vec![CompactString::const_new("amd64")],
+            |s| s.split_whitespace().map(CompactString::new).collect(),
+        );
+
+        let features = parse_incremental_set(vars.get("FEATURES").map_or("", String::as_str));
+
+        let config_protect: Vec<String> = vars.get("CONFIG_PROTECT").map_or_else(
+            || vec!["/etc".to_owned()],
+            |s| s.split_whitespace().map(ToOwned::to_owned).collect(),
+        );
+
+        let config_protect_mask: Vec<String> = vars
+            .get("CONFIG_PROTECT_MASK")
+            .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
+            .unwrap_or_default();
+
+        let distdir = PathBuf::from(
+            vars.get("DISTDIR")
+                .map_or("/var/cache/distfiles", String::as_str),
+        );
+        let pkgdir = PathBuf::from(
+            vars.get("PKGDIR")
+                .map_or("/var/cache/binpkgs", String::as_str),
+        );
+        let tmpdir = PathBuf::from(
+            vars.get("PORTAGE_TMPDIR")
+                .map_or("/var/tmp", String::as_str),
+        );
+
+        Ok(Self {
+            paths,
+            repos,
+            binrepos,
+            profile,
+            vars,
+            rules,
+            global_use_enabled,
+            global_use_disabled,
+            implicit_iuse,
+            accept_keywords,
+            features,
+            config_protect,
+            config_protect_mask,
+            distdir,
+            pkgdir,
+            tmpdir,
+        })
+    }
+
+    pub fn has_feature(&self, feat: &str) -> bool {
+        self.features.contains(feat)
+    }
+
+    pub fn var(&self, name: &str) -> Option<&str> {
+        self.vars.get(name).map(String::as_str)
+    }
+
+    pub fn gentoo_mirrors(&self) -> Vec<&str> {
+        self.vars
+            .get("GENTOO_MIRRORS")
+            .map(|s| s.split_whitespace().collect())
+            .unwrap_or_default()
+    }
+
+    /// Evaluates whether a package is masked by profile or `/etc/portage/package.mask`
+    /// (unless unmasked by `/etc/portage/package.unmask`).
+    pub fn is_masked(&self, cpv: &Cpv, slot: &Slot, repo: Option<&str>) -> bool {
+        let masked_by_profile = self
+            .profile
+            .package_mask
+            .iter()
+            .any(|a| a.matches_pkg(cpv, slot, repo));
+        let masked_by_user = self
+            .rules
+            .package_mask
+            .iter()
+            .any(|a| a.matches_pkg(cpv, slot, repo));
+        if !(masked_by_profile || masked_by_user) {
+            return false;
+        }
+        !self
+            .rules
+            .package_unmask
+            .iter()
+            .any(|a| a.matches_pkg(cpv, slot, repo))
+    }
+
+    /// Checks whether any package keyword satisfies `ACCEPT_KEYWORDS` + `package.accept_keywords`.
+    pub fn is_keyword_accepted(
+        &self,
+        cpv: &Cpv,
+        slot: &Slot,
+        repo: Option<&str>,
+        pkg_keywords: &[CompactString],
+    ) -> bool {
+        let mut accepted: Vec<&str> = self
+            .accept_keywords
+            .iter()
+            .map(CompactString::as_str)
+            .collect();
+        for rule in &self.rules.package_accept_keywords {
+            if rule.atom.matches_pkg(cpv, slot, repo) {
+                if rule.values.is_empty() {
+                    // Empty entry in package.accept_keywords implies ~arch for current arch.
+                    for kw in &self.accept_keywords {
+                        if !kw.starts_with('~') && !kw.starts_with('-') {
+                            accepted.push("~*");
+                        }
+                    }
+                } else {
+                    for v in &rule.values {
+                        accepted.push(v.as_str());
+                    }
+                }
+            }
+        }
+
+        // Handle live/unkeyworded `**` acceptance.
+        if accepted.contains(&"**") {
+            return true;
+        }
+        if pkg_keywords.is_empty() {
+            return false;
+        }
+
+        // Per PMS: `-*` only excludes unlisted arches; explicit positive keywords still match.
+        for kw in pkg_keywords {
+            let k = kw.as_str();
+            if k.starts_with('-') {
+                continue;
+            }
+            if accepted.contains(&k) {
+                return true;
+            }
+            // Stable keyword `amd64` is also accepted when `~amd64` or `*` is accepted.
+            if !k.starts_with('~') {
+                if accepted.contains(&"*") {
+                    return true;
+                }
+                if accepted.iter().any(|a| a.strip_prefix('~') == Some(k)) {
+                    return true;
+                }
+            } else if accepted.contains(&"~*") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Computes effective USE flags for a package following PMS Section 11.1 precedence:
+    /// `IUSE defaults` -> `make.defaults/make.conf` -> `profile package.use` ->
+    /// `user package.use` -> `use.force`/`package.use.force` -> `use.mask`/`package.use.mask`.
+    pub fn effective_use(
+        &self,
+        cpv: &Cpv,
+        slot: &Slot,
+        repo: Option<&str>,
+        iuse: &[CompactString],
+    ) -> EffectiveUse {
+        // 1. Implicit IUSE + declared IUSE defaults (`+flag` enables by default)
+        let mut declared = self.implicit_iuse.clone();
+        let mut enabled = FxHashSet::default();
+
+        for raw in iuse {
+            if let Some(f) = raw.strip_prefix('+') {
+                let c = CompactString::new(f);
+                declared.insert(c.clone());
+                enabled.insert(c);
+            } else if let Some(f) = raw.strip_prefix('-') {
+                declared.insert(CompactString::new(f));
+            } else {
+                declared.insert(raw.clone());
+            }
+        }
+
+        // 2. Global USE (already resolved across profile make.defaults + make.conf + USE_EXPAND + env)
+        for f in &self.global_use_enabled {
+            if declared.contains(f.as_str()) {
+                enabled.insert(f.clone());
+            }
+        }
+        for f in &self.global_use_disabled {
+            enabled.remove(f.as_str());
+        }
+
+        let apply_tokens = |tokens: &[CompactString], target: &mut FxHashSet<CompactString>| {
+            for tok in tokens {
+                if tok == "-*" {
+                    target.clear();
+                } else if let Some(prefix_wild) =
+                    tok.strip_prefix('-').and_then(|s| s.strip_suffix('*'))
+                {
+                    target.retain(|f| !f.starts_with(prefix_wild));
+                } else if let Some(f) = tok.strip_prefix('-') {
+                    target.remove(f);
+                } else if declared.contains(tok.as_str()) {
+                    target.insert(tok.clone());
+                }
+            }
+        };
+
+        // 3. Profile package.use
+        for rule in &self.profile.package_use {
+            if rule.atom.matches_pkg(cpv, slot, repo) {
+                apply_tokens(&rule.values, &mut enabled);
+            }
+        }
+
+        // 4. User /etc/portage/package.use
+        for rule in &self.rules.package_use {
+            if rule.atom.matches_pkg(cpv, slot, repo) {
+                apply_tokens(&rule.values, &mut enabled);
+            }
+        }
+
+        // 5. Profile use.force + package.use.force
+        let mut forced = self.profile.use_force.clone();
+        for rule in &self.profile.package_use_force {
+            if rule.atom.matches_pkg(cpv, slot, repo) {
+                for v in &rule.values {
+                    if let Some(neg) = v.strip_prefix('-') {
+                        forced.remove(neg);
+                    } else {
+                        forced.insert(v.clone());
+                    }
+                }
+            }
+        }
+        for f in &forced {
+            if declared.contains(f.as_str()) {
+                enabled.insert(f.clone());
+            }
+        }
+
+        // 6. Profile use.mask + package.use.mask (mask overrides force per PMS)
+        let mut masked = self.profile.use_mask.clone();
+        for rule in &self.profile.package_use_mask {
+            if rule.atom.matches_pkg(cpv, slot, repo) {
+                for v in &rule.values {
+                    if let Some(neg) = v.strip_prefix('-') {
+                        masked.remove(neg);
+                    } else {
+                        masked.insert(v.clone());
+                    }
+                }
+            }
+        }
+        for m in &masked {
+            enabled.remove(m.as_str());
+        }
+
+        EffectiveUse {
+            enabled,
+            forced,
+            masked,
+        }
+    }
+
+    /// Checks whether an absolute target path (e.g. `/etc/hosts`) is protected by `CONFIG_PROTECT`.
+    pub fn is_config_protected(&self, abs_path: &Path) -> bool {
+        let p = abs_path.to_string_lossy();
+        let in_protect = self
+            .config_protect
+            .iter()
+            .filter(|e| !e.starts_with('-'))
+            .any(|prefix| path_under(&p, prefix));
+        if !in_protect {
+            return false;
+        }
+        !self
+            .config_protect_mask
+            .iter()
+            .filter(|e| !e.starts_with('-'))
+            .any(|prefix| path_under(&p, prefix))
+    }
+
+    /// Returns profile `*system` atoms.
+    pub fn system_atoms(&self) -> &[Atom] {
+        &self.profile.system_packages
+    }
+}
+
+fn path_under(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+fn parse_incremental_set(raw: &str) -> FxHashSet<CompactString> {
+    let mut set = FxHashSet::default();
+    for tok in raw.split_whitespace() {
+        if tok == "-*" {
+            set.clear();
+        } else if let Some(neg) = tok.strip_prefix('-') {
+            set.remove(neg);
+        } else {
+            set.insert(CompactString::new(tok));
+        }
+    }
+    set
+}
