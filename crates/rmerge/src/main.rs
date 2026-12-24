@@ -9,13 +9,15 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use rmerge_config::{PortageConfig, PortagePaths};
 use rmerge_ebuild::{IpcClient, SandboxPolicy, apply_sandbox_and_exec};
-use rmerge_fetch::{DownloadOptions, SyncOptions, sync_repositories};
+use rmerge_fetch::{
+    BinHostSyncStatus, DownloadOptions, SyncOptions, sync_binhost_indexes, sync_repositories,
+};
 use rmerge_merge::unmerge_package;
 use rmerge_pms::{Atom, Version};
 use rmerge_repo::{RepoIndex, Vdb, WorldFile};
 use rmerge_solver::{SolveOptions, SolverError, compute_depclean, parse_user_target, resolve};
 
-use crate::engine::{ExecuteOptions, ensure_binhost_indexes, execute_plan};
+use crate::engine::{ExecuteOptions, execute_plan};
 use crate::i18n::{Lang, Text};
 
 /// High-performance, Portage-compatible Gentoo package manager.
@@ -99,9 +101,29 @@ struct Cli {
     #[arg(short = 'b', long)]
     buildpkg: bool,
 
+    /// Prefer local binary packages from `${PKGDIR}` / binhost cache (`-k`)
+    #[arg(short = 'k', long)]
+    usepkg: bool,
+
+    /// Install ONLY from local binary packages; fail if any is missing (`-K`)
+    #[arg(short = 'K', long)]
+    usepkgonly: bool,
+
     /// Prefer binary packages from configured binhosts (`-g`)
     #[arg(short = 'g', long)]
     getbinpkg: bool,
+
+    /// Install ONLY from binary packages (local or remote binhost); never compile (`-G`)
+    #[arg(short = 'G', long)]
+    getbinpkgonly: bool,
+
+    /// Require binary package USE flags to match effective USE (`y` or `n`)
+    #[arg(long = "binpkg-respect-use")]
+    binpkg_respect_use: Option<String>,
+
+    /// Refresh configured remote binhost `Packages` indexes (`--sync-binhosts`)
+    #[arg(long = "sync-binhosts")]
+    sync_binhosts: bool,
 
     /// Maximum parallel package builds (`-j`; defaults to `EMERGE_DEFAULT_OPTS` or 1)
     #[arg(short = 'j', long)]
@@ -284,6 +306,17 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     if cli.sync {
         return run_sync(&config, None, cli.fetch_jobs, cli.sync_timeout, t);
     }
+    if cli.sync_binhosts {
+        let dl_opts = DownloadOptions {
+            concurrent_files: cli.fetch_jobs.max(1),
+            threads_per_file: cli.download_threads.max(1),
+            show_progress: !cli.quiet,
+            ..DownloadOptions::default()
+        };
+        let reports = sync_binhost_indexes(&config, &dl_opts, false);
+        print_binhost_sync_reports(&reports);
+        return Ok(ExitCode::SUCCESS);
+    }
     if cli.info {
         let index = RepoIndex::load_or_build(&config).map_err(|e| e.to_string())?;
         let vdb = Vdb::load(&config.paths.vdb_dir()).map_err(|e| e.to_string())?;
@@ -334,8 +367,19 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     let effective_ask = cli.ask || defaults.ask;
     let effective_verbose = cli.verbose || defaults.verbose;
     let effective_with_bdeps = cli.with_bdeps || defaults.with_bdeps;
-    let effective_getbinpkg =
-        cli.getbinpkg || defaults.getbinpkg || config.has_feature("getbinpkg");
+    let effective_usepkgonly = cli.usepkgonly || defaults.usepkgonly;
+    let effective_usepkg = cli.usepkg || defaults.usepkg || effective_usepkgonly;
+    let effective_getbinpkgonly = cli.getbinpkgonly || defaults.getbinpkgonly;
+    let effective_getbinpkg = cli.getbinpkg
+        || defaults.getbinpkg
+        || effective_getbinpkgonly
+        || config.has_feature("getbinpkg");
+    let effective_binpkg_respect_use = cli
+        .binpkg_respect_use
+        .as_deref()
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "n" | "no" | "false" | "0"))
+        .or(defaults.binpkg_respect_use)
+        .unwrap_or(true);
     let effective_buildpkg = cli.buildpkg || defaults.buildpkg || config.has_feature("buildpkg");
     let effective_jobs = cli.jobs.or(defaults.jobs).unwrap_or(1).max(1);
     let effective_load = cli.load_average.or(defaults.load_average);
@@ -348,7 +392,14 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     };
 
     if effective_getbinpkg && !cli.pretend {
-        ensure_binhost_indexes(&config, &download_opts, cli.quiet);
+        let reports = sync_binhost_indexes(&config, &download_opts, true);
+        if !cli.quiet {
+            for r in &reports {
+                if let BinHostSyncStatus::Failed(err) = &r.status {
+                    eprintln!("  ! binhost {} ({}): {err}", r.repo, r.uri);
+                }
+            }
+        }
     }
 
     let targets = expand_cli_targets(&cli.targets, &config, &index, &vdb)?;
@@ -361,7 +412,11 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         empty_tree: cli.empty_tree,
         nodeps: cli.nodeps,
         onlydeps: cli.onlydeps,
+        usepkg: effective_usepkg,
+        usepkgonly: effective_usepkgonly,
         getbinpkg: effective_getbinpkg,
+        getbinpkgonly: effective_getbinpkgonly,
+        binpkg_respect_use: effective_binpkg_respect_use,
     };
 
     let t_solve = Instant::now();
@@ -395,6 +450,11 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         download: download_opts,
         fetchonly: cli.fetchonly,
         oneshot: cli.oneshot || cli.targets.iter().any(|s| s.starts_with('@')),
+        usepkg: effective_usepkg,
+        usepkgonly: effective_usepkgonly,
+        getbinpkg: effective_getbinpkg,
+        getbinpkgonly: effective_getbinpkgonly,
+        binpkg_respect_use: effective_binpkg_respect_use,
         buildpkg: effective_buildpkg,
         run_tests: config.has_feature("test"),
         quiet: cli.quiet || defaults.quiet_build,
@@ -466,6 +526,15 @@ fn run_sync(
         timeout_secs,
     };
     let synced = sync_repositories(config, only, &sync_opts).map_err(|e| e.to_string())?;
+    if only.is_none() && !config.binrepos.is_empty() {
+        let dl_opts = DownloadOptions {
+            concurrent_files: concurrency.max(1),
+            show_progress: true,
+            ..DownloadOptions::default()
+        };
+        let bin_reports = sync_binhost_indexes(config, &dl_opts, false);
+        print_binhost_sync_reports(&bin_reports);
+    }
     let t0 = Instant::now();
     let idx = RepoIndex::rebuild(config).map_err(|e| e.to_string())?;
     let summary = synced
@@ -481,6 +550,23 @@ fn run_sync(
         t0.elapsed().as_secs_f64() * 1000.0
     );
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_binhost_sync_reports(reports: &[rmerge_fetch::BinHostSyncReport]) {
+    for r in reports {
+        match &r.status {
+            BinHostSyncStatus::Updated(bytes) => {
+                println!("  binhost {}: updated ({bytes} bytes) <- {}", r.repo, r.uri);
+            }
+            BinHostSyncStatus::NotModified => {
+                println!("  binhost {}: up to date ({})", r.repo, r.uri);
+            }
+            BinHostSyncStatus::Cached => {}
+            BinHostSyncStatus::Failed(err) => {
+                eprintln!("  ! binhost {} ({}): {err}", r.repo, r.uri);
+            }
+        }
+    }
 }
 
 fn run_cache_rebuild(config: &PortageConfig, t: Text) -> Result<ExitCode, String> {

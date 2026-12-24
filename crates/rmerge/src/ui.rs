@@ -126,9 +126,14 @@ fn print_action_row(action: &PlannedAction, verbose: bool) {
         Style::new().bold(),
     );
     let repo_tag = styled_out(&format!("::{}", action.repo), Style::new().dimmed());
+    let bin_tag = action
+        .binpkg_repo
+        .as_deref()
+        .map(|b| format!(" {}", styled_out(&format!("[{b}]"), Style::new().cyan())))
+        .unwrap_or_default();
 
     out_line(&format!(
-        "  {badge} {src_tag} {cat_slash}{pv_bold}{slot_suffix}  {repo_tag}"
+        "  {badge} {src_tag} {cat_slash}{pv_bold}{slot_suffix}  {repo_tag}{bin_tag}"
     ));
 
     if let Some(old) = &action.replacing
@@ -285,6 +290,27 @@ pub fn print_info(config: &PortageConfig, index: &RepoIndex, vdb: &Vdb, t: Text)
                 .join(" "),
         ),
         ("GENTOO_MIRRORS", config.gentoo_mirrors().join(" ")),
+        (
+            "BINREPOS",
+            if config.binrepos.is_empty() {
+                "(none)".to_owned()
+            } else {
+                config
+                    .binrepos
+                    .values()
+                    .map(|b| {
+                        let sig = if b.verify_signature { ", sig" } else { "" };
+                        format!(
+                            "{} (prio={}{sig}, {})",
+                            b.name,
+                            b.priority,
+                            b.sync_uris.join(" ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            },
+        ),
         (
             "Repositories",
             config

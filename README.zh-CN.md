@@ -49,6 +49,10 @@ rmerge -pvuDN @world
 # 仅下载源码包或二进制包（支持 GLEP 75 镜像与 Manifest 校验）
 rmerge -fv sys-apps/ripgrep
 
+# 仅从二进制包安装（`-G` 远端 binhost，`-K` 本地 PKGDIR）或同步 binhost 索引
+rmerge -Gv sys-apps/ripgrep
+rmerge --sync-binhosts
+
 # 交互确认安装（并发构建、多线程分段下载并生成 GLEP 78 GPKG 二进制包）
 rmerge -avb -j4 -l8 --fetch-jobs 4 --download-threads 4 sys-apps/ripgrep
 

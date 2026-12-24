@@ -36,7 +36,7 @@ Each domain has a single authoritative crate:
 - Blockers (`!`, `!!`) never pull unrequested packages into the dependency graph; active blockers matching planned actions are surfaced in the merge plan.
 - Reverse-dependency conflict skipping: during `--update` / `--newuse` / `--changed-use`, fixed-point checks against installed VDB `RDEPEND` trees skip conflicting upgrades/rebuilds (preserving working VDB packages) and report the blocking dependent atom.
 - Actionable conflict diagnostics: on unsatisfiable resolution, performs a relaxed traversal of the target dependency graph to surface copy-pasteable `/etc/portage/package.use` flag adjustments, `REQUIRED_USE` violations, and masked/unkeyworded candidates instead of raw internal solver indices.
-- Binhost integration (`--getbinpkg` / `FEATURES="getbinpkg"`): auto-fetches missing remote `Packages` indexes, matches highest-priority and newest `BUILD_ID` GPKG/XPAK entries over `/var/cache/edb/binhost` and `${PKGDIR}`, verifies `SIZE`/`BLAKE2B`/`SHA512`/`MD5`, and honors `EMERGE_DEFAULT_OPTS` `--usepkg-exclude` / `--getbinpkg-exclude`.
+- Binhost integration (`-k`/`-K`/`-g`/`-G`, `--binpkg-respect-use=y|n`, `--sync-binhosts`, `FEATURES="getbinpkg binpkg-request-signature getbinpkg-force-signature"`): loads `/usr/share/portage/config/binrepos.conf`, `/etc/portage/binrepos.conf` (multi-URI `sync-uri`, `location`, `priority`, `verify-signature`), and legacy `PORTAGE_BINHOST`; prioritizes third-party mirrors over official hosts; syncs remote `Packages` indexes with HTTP `If-Modified-Since`; matches by `CPV`/`SLOT`/effective `USE` and newest `BUILD_ID`; verifies `SIZE`/`BLAKE2B`/`SHA512`/`MD5` and GLEP 78 `OpenPGP` signatures; maintains local `${PKGDIR}/Packages` on `-b`/`buildpkg`.
 - Post-solve Kahn topological sorting orders `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND` while deferring `PDEPEND` to break cycles deterministically.
 
 ## Indexing & Caching (`rmerge-repo`)
@@ -54,7 +54,7 @@ Each domain has a single authoritative crate:
 ## Concurrency, Downloads & Subprocess Reliability
 
 - **Multi-threaded downloading (`rmerge-fetch`)**:
-  - Expands `GENTOO_MIRRORS` using GLEP 75 BLAKE2B-hashed subdirectories (`<mirror>/distfiles/<2-hex>/<file>`) with flat fallback and `profiles/thirdpartymirrors` (`mirror://`) expansion before trying upstream `SRC_URI` endpoints.
+  - Expands `GENTOO_MIRRORS` with third-party/regional mirrors prioritized ahead of official Gentoo hosts (`distfiles.gentoo.org`, `*.gentoo.org`, `distfiles.gentoozh.org`) using GLEP 75 BLAKE2B-hashed subdirectories (`<mirror>/distfiles/<2-hex>/<file>`) with flat fallback and `profiles/thirdpartymirrors` (`mirror://`) expansion before trying upstream `SRC_URI` endpoints (honoring `RESTRICT="mirror"` / `primaryuri`).
   - Displays live download URLs and per-file byte/speed/ETA progress bars (`indicatif::MultiProgress`), with non-TTY status fallback.
   - Concurrent multi-file pool (`--fetch-jobs`) across distfiles with mirror fallback and streaming Manifest verification; supports `-f`/`--fetchonly`.
   - Files >= 2 MiB on HTTP Range-capable mirrors automatically split across `--download-threads` parallel Range workers writing directly to offsets via safe `FileExt::write_all_at` (zero lock contention, zero merge copy); falls back seamlessly to resumable single-stream download otherwise.

@@ -10,7 +10,8 @@ use rmerge_pms::{Manifest, SrcUriEntry};
 use thiserror::Error;
 
 pub use download::{
-    DownloadOptions, expand_distfile_urls, fetch_distfiles, fetch_url_to_file, glep75_prefix,
+    BinHostSyncReport, BinHostSyncStatus, DownloadOptions, expand_distfile_urls, fetch_distfiles,
+    fetch_url_to_file, glep75_prefix, sync_binhost_indexes,
 };
 pub use sync::{SyncOptions, SyncReport, sync_repositories};
 

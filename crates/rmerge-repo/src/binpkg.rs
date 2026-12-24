@@ -1,18 +1,22 @@
+use std::fmt::Write as FmtWrite;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bzip2::read::BzDecoder;
 use compact_str::CompactString;
 use flate2::read::GzDecoder;
 use lzma_rust2::XzReader;
-use rmerge_config::PortageConfig;
+use rmerge_config::{EffectiveUse, PortageConfig};
 use rmerge_pms::{Cpv, Slot};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tar::{Archive, Builder, Header};
 
 use crate::RepoError;
-use crate::crypto::compute_bytes_digests;
+use crate::crypto::{compute_bytes_digests, compute_file_digests};
+use crate::index::EbuildRecord;
 
 /// Supported Gentoo binary package container formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,20 +43,38 @@ impl BinPkgHeader {
     }
 }
 
+/// Outcome of `OpenPGP` signature verification on a GLEP 78 GPKG package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureStatus {
+    /// All present GPKG payload signatures verified cleanly against trusted keys.
+    Verified,
+    /// Package archive contains no detached `.sig` files.
+    Unsigned,
+    /// Local GPG keyring is unreadable or `gpg` binary is unavailable.
+    KeyringUnavailable(String),
+    /// Signature verification failed (tampered archive or untrusted key).
+    Invalid(String),
+}
+
 /// Entry from a Gentoo binary repository `${PKGDIR}/Packages` index.
 #[derive(Debug, Clone)]
 pub struct BinPkgIndexEntry {
     pub binrepo: CompactString,
     pub cpv: Cpv,
     pub slot: Slot,
+    pub repo: Option<CompactString>,
     pub build_id: Option<u64>,
     pub build_time: u64,
     pub size: u64,
     pub path: Option<String>,
+    pub uri: Option<String>,
+    pub local_file: Option<PathBuf>,
+    pub is_local: bool,
     pub use_flags: FxHashSet<CompactString>,
     pub iuse: Vec<CompactString>,
     pub rdepend: String,
     pub md5: Option<String>,
+    pub sha1: Option<String>,
     pub sha512: Option<String>,
     pub blake2b: Option<String>,
 }
@@ -64,22 +86,120 @@ pub struct BinHostIndex {
 }
 
 impl BinHostIndex {
-    /// Loads cached binhost `Packages` entries matching `filter_cpvs` (if non-empty) from
-    /// `/var/cache/edb/binhost`, `binrepos.conf` locations, and `${PKGDIR}/Packages`.
-    /// Filtering raw blocks by `CPV:` avoids allocating tens of thousands of unused entries.
+    /// Loads cached binhost & local `${PKGDIR}` `Packages` entries matching `filter_cpvs`
+    /// (if non-empty).
     pub fn load_for_cpvs(config: &PortageConfig, filter_cpvs: &FxHashSet<String>) -> Self {
+        Self::load_for_cpvs_with_mode(config, filter_cpvs, true)
+    }
+
+    /// Loads matching binary package entries from `${PKGDIR}` and configured binrepos.
+    /// When `include_remote` is false (`--usepkg` / `--usepkgonly`), only packages already
+    /// available locally on disk (`${PKGDIR}` or `binrepo.location`) are included.
+    pub fn load_for_cpvs_with_mode(
+        config: &PortageConfig,
+        filter_cpvs: &FxHashSet<String>,
+        include_remote: bool,
+    ) -> Self {
         let mut by_cpv: FxHashMap<Cpv, Vec<BinPkgIndexEntry>> = FxHashMap::default();
         let edb_binhost = config.paths.root.join("var/cache/edb/binhost");
 
-        let mut ingest = |raw: &str, repo_name: &str| {
-            for entry in parse_packages_index_filtered(raw, repo_name, filter_cpvs) {
-                by_cpv.entry(entry.cpv.clone()).or_default().push(entry);
+        let ingest = |by_cpv: &mut FxHashMap<Cpv, Vec<BinPkgIndexEntry>>,
+                      raw: &str,
+                      repo_name: &str,
+                      base_dir: Option<&Path>,
+                      is_pkgdir: bool| {
+            for mut entry in parse_packages_index_filtered(raw, repo_name, filter_cpvs) {
+                let rel_path = entry.default_rel_path();
+                let local_candidate = base_dir
+                    .map(|d| d.join(&rel_path))
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        let p = config.pkgdir.join(&rel_path);
+                        p.is_file().then_some(p)
+                    });
+                entry.is_local = is_pkgdir || local_candidate.is_some();
+                entry.local_file = local_candidate;
+                if include_remote || entry.is_local {
+                    by_cpv.entry(entry.cpv.clone()).or_default().push(entry);
+                }
             }
         };
 
         let local_pkg_idx = config.pkgdir.join("Packages");
         if let Ok(raw) = fs::read_to_string(&local_pkg_idx) {
-            ingest(&raw, "local");
+            ingest(&mut by_cpv, &raw, "local", Some(&config.pkgdir), true);
+        }
+
+        // Also discover loose `.gpkg.tar` files in `${PKGDIR}/<cat>/<pkg>/` not yet indexed in `Packages`.
+        if config.pkgdir.is_dir() && !filter_cpvs.is_empty() {
+            for cpv_str in filter_cpvs {
+                let Ok(cpv) = cpv_str.parse::<Cpv>() else {
+                    continue;
+                };
+                if by_cpv
+                    .get(&cpv)
+                    .is_some_and(|list| list.iter().any(|e| e.binrepo == "local"))
+                {
+                    continue;
+                }
+                let pkg_dir = config
+                    .pkgdir
+                    .join(cpv.category.as_str())
+                    .join(cpv.package.as_str());
+                if let Ok(rd) = fs::read_dir(&pkg_dir) {
+                    let prefix = cpv.pf();
+                    for item in rd.filter_map(Result::ok) {
+                        let path = item.path();
+                        let fname = item.file_name().to_string_lossy().into_owned();
+                        if !fname.ends_with(".gpkg.tar") || !fname.starts_with(&prefix) {
+                            continue;
+                        }
+                        if let Ok(hdr) = read_binpkg_metadata(&path) {
+                            let slot = hdr
+                                .get_str("SLOT")
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or_default();
+                            let use_flags = hdr
+                                .get_str("USE")
+                                .map(|s| s.split_whitespace().map(CompactString::new).collect())
+                                .unwrap_or_default();
+                            let iuse = hdr
+                                .get_str("IUSE")
+                                .map(|s| s.split_whitespace().map(CompactString::new).collect())
+                                .unwrap_or_default();
+                            let build_id = hdr.get_str("BUILD_ID").and_then(|s| s.parse().ok());
+                            let build_time = hdr
+                                .get_str("BUILD_TIME")
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let size = fs::metadata(&path).map_or(0, |m| m.len());
+                            by_cpv
+                                .entry(cpv.clone())
+                                .or_default()
+                                .push(BinPkgIndexEntry {
+                                    binrepo: CompactString::const_new("local"),
+                                    cpv: cpv.clone(),
+                                    slot,
+                                    repo: hdr.get_str("repository").map(CompactString::new),
+                                    build_id,
+                                    build_time,
+                                    size,
+                                    path: Some(format!("{}/{}/{fname}", cpv.category, cpv.package)),
+                                    uri: None,
+                                    local_file: Some(path),
+                                    is_local: true,
+                                    use_flags,
+                                    iuse,
+                                    rdepend: hdr.get_str("RDEPEND").unwrap_or_default(),
+                                    md5: None,
+                                    sha1: None,
+                                    sha512: None,
+                                    blake2b: None,
+                                });
+                        }
+                    }
+                }
+            }
         }
 
         for repo in config.binrepos.values() {
@@ -87,18 +207,25 @@ impl BinHostIndex {
             if let Some(loc) = &repo.location {
                 candidates.push(loc.join("Packages"));
             }
-            if let Some(stripped) = repo
-                .sync_uri
-                .strip_prefix("https://")
-                .or_else(|| repo.sync_uri.strip_prefix("http://"))
-            {
-                let rel = stripped.trim_end_matches('/');
-                candidates.push(edb_binhost.join(rel).join("Packages"));
+            for uri in &repo.sync_uris {
+                if let Some(stripped) = uri
+                    .strip_prefix("https://")
+                    .or_else(|| uri.strip_prefix("http://"))
+                {
+                    let rel = stripped.trim_end_matches('/');
+                    candidates.push(edb_binhost.join(rel).join("Packages"));
+                }
             }
 
             for path in candidates {
                 if let Ok(raw) = fs::read_to_string(&path) {
-                    ingest(&raw, repo.name.as_str());
+                    ingest(
+                        &mut by_cpv,
+                        &raw,
+                        repo.name.as_str(),
+                        repo.location.as_deref(),
+                        false,
+                    );
                     break;
                 }
             }
@@ -132,6 +259,20 @@ impl BinHostIndex {
         eff_use: &FxHashSet<CompactString>,
         iuse: &[CompactString],
     ) -> Vec<&BinPkgIndexEntry> {
+        self.find_all_matching_opts(cpv, None, eff_use, iuse, true, false)
+    }
+
+    /// Full Portage-compatible binary package matcher supporting `SLOT` checks,
+    /// `--binpkg-respect-use=y|n`, and `--usepkg` (`local_only`) filtering.
+    pub fn find_all_matching_opts(
+        &self,
+        cpv: &Cpv,
+        slot: Option<&Slot>,
+        eff_use: &FxHashSet<CompactString>,
+        iuse: &[CompactString],
+        respect_use: bool,
+        local_only: bool,
+    ) -> Vec<&BinPkgIndexEntry> {
         let Some(entries) = self.by_cpv.get(cpv) else {
             return Vec::new();
         };
@@ -143,11 +284,21 @@ impl BinHostIndex {
         // Preserve binrepo priority ordering while picking highest BUILD_ID / BUILD_TIME within each binrepo.
         let mut by_repo: Vec<(CompactString, Vec<&BinPkgIndexEntry>)> = Vec::new();
         for entry in entries {
-            let matches_use = declared
-                .iter()
-                .all(|&flag| eff_use.contains(flag) == entry.use_flags.contains(flag));
-            if !matches_use {
+            if local_only && !entry.is_local {
                 continue;
+            }
+            if let Some(s) = slot
+                && entry.slot.slot != s.slot
+            {
+                continue;
+            }
+            if respect_use {
+                let matches_use = declared
+                    .iter()
+                    .all(|&flag| eff_use.contains(flag) == entry.use_flags.contains(flag));
+                if !matches_use {
+                    continue;
+                }
             }
             if let Some((_, list)) = by_repo.iter_mut().find(|(r, _)| *r == entry.binrepo) {
                 list.push(entry);
@@ -170,6 +321,29 @@ impl BinHostIndex {
     }
 }
 
+impl BinPkgIndexEntry {
+    /// Returns the relative archive path under `${PKGDIR}` or binhost base URI.
+    pub fn default_rel_path(&self) -> String {
+        if let Some(p) = &self.path {
+            return p.clone();
+        }
+        match self.build_id {
+            Some(id) => format!(
+                "{}/{}/{}-{id}.gpkg.tar",
+                self.cpv.category,
+                self.cpv.package,
+                self.cpv.pf()
+            ),
+            None => format!(
+                "{}/{}/{}.gpkg.tar",
+                self.cpv.category,
+                self.cpv.package,
+                self.cpv.pf()
+            ),
+        }
+    }
+}
+
 /// Parses a Portage `${PKGDIR}/Packages` index file.
 pub fn parse_packages_index(raw: &str, binrepo: &str) -> Vec<BinPkgIndexEntry> {
     parse_packages_index_filtered(raw, binrepo, &FxHashSet::default())
@@ -181,8 +355,14 @@ fn parse_packages_index_filtered(
     filter_cpvs: &FxHashSet<String>,
 ) -> Vec<BinPkgIndexEntry> {
     let mut entries = Vec::new();
+    let mut sections = raw.split("\n\n");
+    let header_uri = sections.next().and_then(|hdr| {
+        hdr.lines()
+            .find_map(|l| l.strip_prefix("URI:").map(|v| v.trim().to_owned()))
+    });
+
     // Sections are separated by blank lines; the first section is the global header.
-    for block in raw.split("\n\n").skip(1) {
+    for block in sections {
         if !filter_cpvs.is_empty() {
             let Some(cpv_val) = block
                 .lines()
@@ -229,19 +409,234 @@ fn parse_packages_index_filtered(
             binrepo: CompactString::new(binrepo),
             cpv,
             slot,
+            repo: fields.get("REPO").map(|&s| CompactString::new(s)),
             build_id,
             build_time,
             size,
             path: fields.get("PATH").map(|&s| s.to_owned()),
+            uri: fields
+                .get("URI")
+                .map(|&s| s.to_owned())
+                .or_else(|| header_uri.clone()),
+            local_file: None,
+            is_local: false,
             use_flags,
             iuse,
             rdepend: fields.get("RDEPEND").copied().unwrap_or("").to_owned(),
             md5: fields.get("MD5").map(|&s| s.to_owned()),
+            sha1: fields.get("SHA1").map(|&s| s.to_owned()),
             sha512: fields.get("SHA512").map(|&s| s.to_owned()),
             blake2b: fields.get("BLAKE2B").map(|&s| s.to_owned()),
         });
     }
     entries
+}
+
+/// Updates or creates `${PKGDIR}/Packages` atomically after building a local GPKG binary package,
+/// keeping local binary packages immediately discoverable by `rmerge -k` and `emerge -k`.
+pub fn update_local_packages_index(
+    pkgdir: &Path,
+    record: &EbuildRecord,
+    gpkg_path: &Path,
+    eff_use: &EffectiveUse,
+    build_id: Option<u64>,
+) -> Result<(), RepoError> {
+    let digests = compute_file_digests(gpkg_path)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let rel_path = gpkg_path
+        .strip_prefix(pkgdir)
+        .unwrap_or(gpkg_path)
+        .to_string_lossy()
+        .into_owned();
+    let cpv_str = record.cpv.to_string();
+
+    let mut use_sorted: Vec<&str> = eff_use.enabled.iter().map(CompactString::as_str).collect();
+    use_sorted.sort_unstable();
+    let iuse_joined: String = record
+        .meta
+        .iuse
+        .iter()
+        .map(CompactString::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut new_block = String::new();
+    if let Some(id) = build_id {
+        let _ = writeln!(new_block, "BUILD_ID: {id}");
+    }
+    let _ = writeln!(
+        new_block,
+        "BUILD_TIME: {now}\nCPV: {cpv_str}\nEAPI: {}\nIUSE: {iuse_joined}\nMD5: {}\nPATH: {rel_path}\nREPO: {}\nSHA512: {}\nBLAKE2B: {}\nSIZE: {}\nSLOT: {}\nUSE: {}",
+        record.meta.eapi,
+        digests.md5,
+        record.repo,
+        digests.sha512,
+        digests.blake2b,
+        digests.size,
+        record.meta.slot,
+        use_sorted.join(" "),
+    );
+    if !record.meta.rdepend.is_empty() {
+        let _ = writeln!(new_block, "RDEPEND: {}", record.meta.rdepend);
+    }
+
+    let idx_path = pkgdir.join("Packages");
+    let mut kept_blocks: Vec<String> = Vec::new();
+    if let Ok(existing) = fs::read_to_string(&idx_path) {
+        for block in existing.split("\n\n").skip(1) {
+            let trimmed = block.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let same_cpv = trimmed
+                .lines()
+                .find_map(|l| l.strip_prefix("CPV:").map(str::trim))
+                == Some(cpv_str.as_str());
+            let same_bid = trimmed.lines().find_map(|l| {
+                l.strip_prefix("BUILD_ID:")
+                    .and_then(|v| v.trim().parse().ok())
+            }) == build_id;
+            if same_cpv && same_bid {
+                continue;
+            }
+            kept_blocks.push(format!("{trimmed}\n"));
+        }
+    }
+    kept_blocks.push(new_block);
+
+    let mut content = format!(
+        "PACKAGES: {}\nTIMESTAMP: {now}\nVERSION: 0\n\n",
+        kept_blocks.len()
+    );
+    content.push_str(&kept_blocks.join("\n"));
+
+    let tmp_path = pkgdir.join(".Packages.rmerge_tmp");
+    fs::write(&tmp_path, content).map_err(|source| RepoError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    fs::rename(&tmp_path, &idx_path).map_err(|source| RepoError::Io {
+        path: idx_path,
+        source,
+    })?;
+    Ok(())
+}
+
+/// Verifies detached `OpenPGP` signatures (`metadata.tar.*.sig`, `image.tar.*.sig`) embedded
+/// inside a GLEP 78 `.gpkg.tar` package using host `/usr/bin/gpg` across process boundaries.
+pub fn verify_gpkg_signature(gpkg_path: &Path, gnupg_dir: &Path) -> SignatureStatus {
+    let Ok(file) = File::open(gpkg_path) else {
+        return SignatureStatus::Invalid(format!("cannot open {}", gpkg_path.display()));
+    };
+    let Ok(tmp) = tempfile::tempdir() else {
+        return SignatureStatus::KeyringUnavailable("cannot create temp dir".to_owned());
+    };
+
+    let mut archive = Archive::new(file);
+    let Ok(entries) = archive.entries() else {
+        return SignatureStatus::Invalid("invalid tar archive".to_owned());
+    };
+
+    let mut extracted: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(rel) = entry.path().map(std::borrow::Cow::into_owned) else {
+            continue;
+        };
+        let Some(fname) = rel.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let interesting = fname.starts_with("metadata.tar")
+            || fname.starts_with("image.tar")
+            || fname.starts_with("Manifest");
+        if !interesting {
+            continue;
+        }
+        let dest = tmp.path().join(fname);
+        let mut entry = entry;
+        if let Ok(mut out) = File::create(&dest)
+            && io::copy(&mut entry, &mut out).is_ok()
+        {
+            extracted.push(dest);
+        }
+    }
+
+    let sig_pairs: Vec<(PathBuf, PathBuf)> = extracted
+        .iter()
+        .filter_map(|sig| {
+            let name = sig.file_name()?.to_str()?;
+            let payload_name = name.strip_suffix(".sig")?;
+            let payload = tmp.path().join(payload_name);
+            payload.is_file().then_some((sig.clone(), payload))
+        })
+        .collect();
+
+    if sig_pairs.is_empty() {
+        return SignatureStatus::Unsigned;
+    }
+
+    // Determine usable GNUPGHOME: prefer configured `/etc/portage/gnupg`, falling back to
+    // importing `/usr/share/openpgp-keys/gentoo-release.asc` into an ephemeral keyring when unprivileged.
+    let mut ephemeral_gpg: Option<tempfile::TempDir> = None;
+    let effective_gnupg = if gnupg_dir.is_dir() && fs::read_dir(gnupg_dir).is_ok() {
+        gnupg_dir.to_path_buf()
+    } else {
+        let release_key = Path::new("/usr/share/openpgp-keys/gentoo-release.asc");
+        if release_key.is_file()
+            && let Ok(ephem) = tempfile::tempdir()
+        {
+            let import_ok = Command::new("gpg")
+                .env("GNUPGHOME", ephem.path())
+                .args(["--batch", "--quiet", "--import"])
+                .arg(release_key)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if import_ok {
+                let p = ephem.path().to_path_buf();
+                ephemeral_gpg = Some(ephem);
+                p
+            } else {
+                return SignatureStatus::KeyringUnavailable(format!(
+                    "keyring {} unreadable and fallback key import failed",
+                    gnupg_dir.display()
+                ));
+            }
+        } else {
+            return SignatureStatus::KeyringUnavailable(format!(
+                "keyring {} not accessible",
+                gnupg_dir.display()
+            ));
+        }
+    };
+
+    for (sig, payload) in &sig_pairs {
+        let out = Command::new("gpg")
+            .env("GNUPGHOME", &effective_gnupg)
+            .args(["--batch", "--verify"])
+            .arg(sig)
+            .arg(payload)
+            .stdin(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let msg = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                drop(ephemeral_gpg);
+                return SignatureStatus::Invalid(msg);
+            }
+            Err(e) => {
+                drop(ephemeral_gpg);
+                return SignatureStatus::KeyringUnavailable(format!("gpg exec failed: {e}"));
+            }
+        }
+    }
+
+    drop(ephemeral_gpg);
+    SignatureStatus::Verified
 }
 
 /// Detects container format (GPKG vs XPAK) and extracts all metadata key/value entries.

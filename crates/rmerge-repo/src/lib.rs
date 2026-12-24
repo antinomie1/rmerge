@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use binpkg::{
-    BinHostIndex, BinPkgFormat, BinPkgHeader, BinPkgIndexEntry, GpkgBuilder, read_binpkg_metadata,
+    BinHostIndex, BinPkgFormat, BinPkgHeader, BinPkgIndexEntry, GpkgBuilder, SignatureStatus,
+    read_binpkg_metadata, update_local_packages_index, verify_gpkg_signature,
 };
 pub use crypto::{FileDigests, compute_file_digests, verify_manifest_entry};
 pub use index::{EbuildRecord, RepoIndex};

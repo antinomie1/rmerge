@@ -131,9 +131,10 @@ src_install() {
     assert!(root.join("usr/bin/demo-bin").is_file());
     assert!(root.join("var/db/pkg/app-misc/demo-1.0/CONTENTS").is_file());
     assert!(
-        root.join("var/cache/binpkgs/app-misc/demo/demo-1.0.gpkg.tar")
+        root.join("var/cache/binpkgs/app-misc/demo/demo-1.0-1.gpkg.tar")
             .is_file()
     );
+    assert!(root.join("var/cache/binpkgs/Packages").is_file());
     assert_eq!(
         fs::read_to_string(root.join("var/lib/portage/world")).unwrap(),
         "app-misc/demo\n"
@@ -160,6 +161,31 @@ src_install() {
         fs::read_to_string(root.join("var/lib/portage/world")).unwrap(),
         ""
     );
+
+    // 4. Reinstall purely from local `${PKGDIR}` via `-K` (`--usepkgonly`) with zero source build
+    let bin_reinstall = Command::new(rmerge_bin())
+        .args([
+            "--lang",
+            "en",
+            "--root",
+            &root.to_string_lossy(),
+            "--config-root",
+            &root.to_string_lossy(),
+            "-K",
+            "-1",
+            "-q",
+            "app-misc/demo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bin_reinstall.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bin_reinstall.stderr)
+    );
+    assert!(root.join("usr/bin/demo-bin").is_file());
+    let bin_stdout = String::from_utf8_lossy(&bin_reinstall.stdout);
+    assert!(bin_stdout.contains("[local]"), "stdout: {bin_stdout}");
 }
 
 #[test]
@@ -250,4 +276,234 @@ src_install() {{ dobin "${{S}}/{short}-bin"; }}
         assert!(root.join(format!("usr/bin/{short}-bin")).is_file());
     }
     assert!(root.join("var/db/pkg/app-misc/top-1.0/CONTENTS").is_file());
+}
+
+#[test]
+fn cli_remote_binhost_sync_304_getbinpkgonly_and_location_cache() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("var/db/repos/testrepo");
+    let binhost_loc = root.join("var/cache/binhost/mybin");
+
+    // 1. Build a valid GPKG binary package payload served by a local HTTP binhost.
+    let img_dir = dir.path().join("pkg_img");
+    write_file(
+        &img_dir.join("usr/bin/binhello"),
+        "#!/bin/sh\necho from-binhost\n",
+    );
+    let gpkg_src = dir.path().join("binhello-1.0-2.gpkg.tar");
+    let mut gpkg = rmerge_repo::GpkgBuilder::new("binhello-1.0", Some(2));
+    gpkg.add_metadata("PF", b"binhello-1.0".to_vec());
+    gpkg.add_metadata("SLOT", b"0".to_vec());
+    gpkg.add_metadata("EAPI", b"8".to_vec());
+    gpkg.add_metadata("USE", b"fast".to_vec());
+    gpkg.build(&img_dir, &gpkg_src).unwrap();
+
+    let gpkg_bytes = Arc::new(fs::read(&gpkg_src).unwrap());
+    let digests = rmerge_repo::compute_file_digests(&gpkg_src).unwrap();
+    let packages_idx = Arc::new(format!(
+        "PACKAGES: 1\nTIMESTAMP: 1700000000\nVERSION: 0\n\n\
+         BUILD_ID: 2\nBUILD_TIME: 1700000000\nCPV: app-misc/binhello-1.0\n\
+         EAPI: 8\nIUSE: +fast\nMD5: {}\nPATH: app-misc/binhello/binhello-1.0-2.gpkg.tar\n\
+         SHA512: {}\nBLAKE2B: {}\nSIZE: {}\nSLOT: 0\nUSE: fast\n\n",
+        digests.md5, digests.sha512, digests.blake2b, digests.size
+    ));
+
+    // 2. Start lightweight local HTTP server supporting `If-Modified-Since` -> 304.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let pkg_srv = Arc::clone(&packages_idx);
+    let archive_srv = Arc::clone(&gpkg_bytes);
+
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let pkg = Arc::clone(&pkg_srv);
+                    let bin = Arc::clone(&archive_srv);
+                    std::thread::spawn(move || {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).is_err() {
+                            return;
+                        }
+                        let mut has_ims = false;
+                        loop {
+                            let mut hdr = String::new();
+                            if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" {
+                                break;
+                            }
+                            if hdr.to_ascii_lowercase().starts_with("if-modified-since:") {
+                                has_ims = true;
+                            }
+                        }
+                        let is_head = req_line.starts_with("HEAD ");
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                        if path == "/Packages" {
+                            if has_ims {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
+                                );
+                            } else {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    pkg.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                if !is_head {
+                                    let _ = stream.write_all(pkg.as_bytes());
+                                }
+                            }
+                        } else if path == "/app-misc/binhello/binhello-1.0-2.gpkg.tar" {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bin.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            if !is_head {
+                                let _ = stream.write_all(&bin);
+                            }
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 3. Configure repo + binrepos.conf pointing to local HTTP binhost.
+    write_file(
+        &root.join("etc/portage/repos.conf/testrepo.conf"),
+        &format!(
+            "[DEFAULT]\nmain-repo = testrepo\n\n[testrepo]\nlocation = {}\n",
+            repo.display()
+        ),
+    );
+    write_file(
+        &root.join("etc/portage/binrepos.conf/mybin.conf"),
+        &format!(
+            "[mybin]\npriority = 100\nsync-uri = http://{addr}\nlocation = {}\n",
+            binhost_loc.display()
+        ),
+    );
+    write_file(
+        &root.join("etc/portage/make.conf"),
+        &format!(
+            "ACCEPT_KEYWORDS=\"amd64\"\nPORTAGE_TMPDIR=\"{}\"\nDISTDIR=\"{}\"\nPKGDIR=\"{}\"\n",
+            root.join("var/tmp").display(),
+            root.join("var/cache/distfiles").display(),
+            root.join("var/cache/binpkgs").display(),
+        ),
+    );
+    write_file(
+        &repo.join("metadata/md5-cache/app-misc/binhello-1.0"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nIUSE=+fast\nDESCRIPTION=Binpkg test\n",
+    );
+    write_file(
+        &repo.join("app-misc/binhello/binhello-1.0.ebuild"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nIUSE=+fast\nsrc_compile() { die \"must not compile\"; }\n",
+    );
+    write_file(
+        &repo.join("metadata/md5-cache/app-misc/nobin-1.0"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nDESCRIPTION=No binpkg test\n",
+    );
+    write_file(
+        &repo.join("app-misc/nobin/nobin-1.0.ebuild"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\n",
+    );
+
+    // 4. First `--sync-binhosts` downloads Packages; second gets 304 Not Modified!
+    let sync1 = Command::new(rmerge_bin())
+        .args([
+            "--lang",
+            "en",
+            "--root",
+            &root.to_string_lossy(),
+            "--config-root",
+            &root.to_string_lossy(),
+            "--sync-binhosts",
+        ])
+        .output()
+        .unwrap();
+    assert!(sync1.status.success());
+    assert!(String::from_utf8_lossy(&sync1.stdout).contains("updated"));
+
+    let sync2 = Command::new(rmerge_bin())
+        .args([
+            "--lang",
+            "en",
+            "--root",
+            &root.to_string_lossy(),
+            "--config-root",
+            &root.to_string_lossy(),
+            "--sync-binhosts",
+        ])
+        .output()
+        .unwrap();
+    assert!(sync2.status.success());
+    assert!(String::from_utf8_lossy(&sync2.stdout).contains("up to date"));
+
+    // 5. `-G` (`--getbinpkgonly`) installs purely from binhost into `binrepo.location` + `${ROOT}`!
+    let inst = Command::new(rmerge_bin())
+        .args([
+            "--lang",
+            "en",
+            "--root",
+            &root.to_string_lossy(),
+            "--config-root",
+            &root.to_string_lossy(),
+            "-G",
+            "-1",
+            "-q",
+            "app-misc/binhello",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inst.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    assert!(root.join("usr/bin/binhello").is_file());
+    assert!(
+        binhost_loc
+            .join("app-misc/binhello/binhello-1.0-2.gpkg.tar")
+            .is_file()
+    );
+    assert!(String::from_utf8_lossy(&inst.stdout).contains("[mybin]"));
+
+    // 6. `-G` fails cleanly when no binary package exists (never falls back to compiling).
+    let missing = Command::new(rmerge_bin())
+        .args([
+            "--lang",
+            "en",
+            "--root",
+            &root.to_string_lossy(),
+            "--config-root",
+            &root.to_string_lossy(),
+            "-G",
+            "-1",
+            "app-misc/nobin",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
 }

@@ -221,3 +221,74 @@ EMERGE_DEFAULT_OPTS="--jobs=4 --load-average=6.5 --ask --verbose --with-bdeps=y 
         )
     );
 }
+
+#[test]
+fn mirrors_prioritized_over_official_and_full_binrepos_config() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let profile = root.join("var/db/repos/gentoo/profiles/test");
+
+    write(&profile.join("make.defaults"), "ARCH=\"amd64\"\n");
+    write(
+        &root.join("usr/share/portage/config/binrepos.conf"),
+        "[DEFAULT]\nverify-signature = true\n",
+    );
+    write(
+        &root.join("etc/portage/binrepos.conf/bin.conf"),
+        "[official-bin]\n\
+priority = 10\n\
+sync-uri = https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64/\n\
+\n\
+[mirror-bin]\n\
+priority = 10\n\
+sync-uri = https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64-v3/ https://mirrors.bfsu.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64-v3/\n\
+location = /var/cache/binhost/v3\n",
+    );
+    fs::create_dir_all(root.join("etc/portage")).unwrap();
+    symlink(&profile, root.join("etc/portage/make.profile")).unwrap();
+    write(
+        &root.join("etc/portage/make.conf"),
+        r#"GENTOO_MIRRORS="https://distfiles.gentoo.org/ https://mirrors.ustc.edu.cn/gentoo/ https://distfiles.gentoozh.org https://mirror.nyist.edu.cn/gentoo-zh"
+PORTAGE_BINHOST="https://distfiles.gentoo.org/bin/ https://mirrors.sjtug.sjtu.edu.cn/gentoo/bin/"
+EMERGE_DEFAULT_OPTS="--usepkg --binpkg-respect-use=n"
+"#,
+    );
+
+    let cfg = PortageConfig::load(PortagePaths::new(root, root)).unwrap();
+
+    // 1. Third-party mirrors prioritized ahead of official Gentoo / gentoozh hosts
+    assert_eq!(
+        cfg.gentoo_mirrors(),
+        vec![
+            "https://mirrors.ustc.edu.cn/gentoo/",
+            "https://mirror.nyist.edu.cn/gentoo-zh",
+            "https://distfiles.gentoo.org/",
+            "https://distfiles.gentoozh.org",
+        ]
+    );
+
+    // 2. Equal-priority binrepos put mirror ahead of official; multi-URI sync-uri puts mirror first
+    let repo_names: Vec<&str> = cfg.binrepos.keys().map(CompactString::as_str).collect();
+    assert_eq!(repo_names[0], "mirror-bin");
+    assert_eq!(repo_names[1], "official-bin");
+    let mirror_bin = cfg.binrepos.get("mirror-bin").unwrap();
+    assert!(mirror_bin.verify_signature);
+    assert_eq!(
+        mirror_bin.sync_uris,
+        vec![
+            "https://mirrors.bfsu.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64-v3/",
+            "https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64-v3/",
+        ]
+    );
+
+    // 3. Legacy PORTAGE_BINHOST synthesized with mirror first
+    let legacy = cfg.binrepos.get("portage-binhost-1").unwrap();
+    assert_eq!(
+        legacy.primary_uri(),
+        "https://mirrors.sjtug.sjtu.edu.cn/gentoo/bin/"
+    );
+
+    // 4. EMERGE_DEFAULT_OPTS binpkg flags
+    assert!(cfg.emerge_defaults.usepkg);
+    assert_eq!(cfg.emerge_defaults.binpkg_respect_use, Some(false));
+}

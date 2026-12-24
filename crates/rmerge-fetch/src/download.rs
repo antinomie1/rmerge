@@ -5,13 +5,13 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blake2::{Blake2b512, Digest};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use owo_colors::{OwoColorize, Stream, Style};
 use rayon::prelude::*;
-use rmerge_config::PortageConfig;
+use rmerge_config::{PortageConfig, prioritize_mirrors};
 use rmerge_repo::{FileLock, verify_manifest_entry};
 use ureq::Agent;
 
@@ -114,13 +114,14 @@ pub fn expand_distfile_urls(task: &DistfileTask, config: &PortageConfig) -> Vec<
         }
     }
 
-    // Upstream `SRC_URI` URLs (expanding `mirror://<group>/<path>` via `thirdpartymirrors`).
+    // Upstream `SRC_URI` URLs (expanding `mirror://<group>/<path>` via `thirdpartymirrors`,
+    // keeping non-official mirrors ahead of official hosts).
     for raw_url in &task.urls {
         if let Some(rest) = raw_url.strip_prefix("mirror://") {
             if let Some((group, rel_path)) = rest.split_once('/')
                 && let Some(bases) = config.thirdparty_mirrors.get(group)
             {
-                for b in bases {
+                for b in prioritize_mirrors(bases) {
                     let base = b.trim_end_matches('/');
                     if group == "gentoo" {
                         push_unique(&mut upstream_urls, format!("{base}/{hash_dir}/{rel_path}"));
@@ -235,6 +236,185 @@ pub fn fetch_url_to_file(
         source,
     })?;
     Ok(downloaded)
+}
+
+/// Status of refreshing a single binhost `Packages` index.
+#[derive(Debug, Clone)]
+pub enum BinHostSyncStatus {
+    Updated(u64),
+    NotModified,
+    Cached,
+    Failed(String),
+}
+
+/// Summary for one configured binhost after index synchronization.
+#[derive(Debug, Clone)]
+pub struct BinHostSyncReport {
+    pub repo: String,
+    pub uri: String,
+    pub status: BinHostSyncStatus,
+}
+
+/// Concurrently fetches or updates remote binhost `Packages` indexes into
+/// `${ROOT}/var/cache/edb/binhost/<uri>/Packages` (using HTTP `If-Modified-Since`
+/// when a cached index already exists). When `only_missing` is true, existing local
+/// caches are kept untouched without hitting the network.
+pub fn sync_binhost_indexes(
+    config: &PortageConfig,
+    opts: &DownloadOptions,
+    only_missing: bool,
+) -> Vec<BinHostSyncReport> {
+    let repos: Vec<_> = config.binrepos.values().cloned().collect();
+    if repos.is_empty() {
+        return Vec::new();
+    }
+
+    let edb_binhost = config.paths.root.join("var/cache/edb/binhost");
+    let multi = MultiProgress::new();
+    if !opts.show_progress {
+        multi.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+
+    repos
+        .par_iter()
+        .map(|repo| {
+            let http_uris: Vec<&String> = repo
+                .sync_uris
+                .iter()
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                .collect();
+            if http_uris.is_empty() {
+                return BinHostSyncReport {
+                    repo: repo.name.to_string(),
+                    uri: repo.primary_uri().to_owned(),
+                    status: BinHostSyncStatus::Cached,
+                };
+            }
+
+            if only_missing {
+                let has_loc = repo
+                    .location
+                    .as_ref()
+                    .is_some_and(|l| l.join("Packages").is_file());
+                let has_edb = http_uris.iter().any(|u| {
+                    let rel = u
+                        .strip_prefix("https://")
+                        .or_else(|| u.strip_prefix("http://"))
+                        .unwrap_or(u)
+                        .trim_end_matches('/');
+                    edb_binhost.join(rel).join("Packages").is_file()
+                });
+                if has_loc || has_edb {
+                    return BinHostSyncReport {
+                        repo: repo.name.to_string(),
+                        uri: http_uris[0].clone(),
+                        status: BinHostSyncStatus::Cached,
+                    };
+                }
+            }
+
+            let mut last_err = String::from("no reachable sync-uri");
+            for uri in &http_uris {
+                let rel = uri
+                    .strip_prefix("https://")
+                    .or_else(|| uri.strip_prefix("http://"))
+                    .unwrap_or(uri)
+                    .trim_end_matches('/');
+                let dest = edb_binhost.join(rel).join("Packages");
+                let pkg_url = format!("{}/Packages", uri.trim_end_matches('/'));
+
+                // If cached locally and refreshing, send conditional `If-Modified-Since`.
+                if !only_missing
+                    && let Ok(meta) = fs::metadata(&dest)
+                    && let Ok(mtime) = meta.modified()
+                    && let Some(http_date) = format_http_date(mtime)
+                {
+                    let probe = build_probe_agent(opts.timeout_secs);
+                    if let Ok(resp) = probe
+                        .head(&pkg_url)
+                        .header("If-Modified-Since", &http_date)
+                        .call()
+                        && resp.status().as_u16() == 304
+                    {
+                        return BinHostSyncReport {
+                            repo: repo.name.to_string(),
+                            uri: (*uri).clone(),
+                            status: BinHostSyncStatus::NotModified,
+                        };
+                    }
+                }
+
+                if let Some(parent) = dest.parent()
+                    && let Err(e) = fs::create_dir_all(parent)
+                {
+                    last_err = e.to_string();
+                    continue;
+                }
+                let part = dest.with_extension("rmerge_part");
+                let agent = build_http_agent(opts.timeout_secs);
+                let probe = build_probe_agent(opts.timeout_secs);
+                let label = format!("{}/Packages", repo.name);
+                match download_best_strategy(
+                    &agent, &probe, &pkg_url, &part, &label, opts, &multi, None,
+                ) {
+                    Ok(bytes) => {
+                        if let Err(e) = fs::rename(&part, &dest) {
+                            let _ = fs::remove_file(&part);
+                            last_err = e.to_string();
+                            continue;
+                        }
+                        return BinHostSyncReport {
+                            repo: repo.name.to_string(),
+                            uri: (*uri).clone(),
+                            status: BinHostSyncStatus::Updated(bytes),
+                        };
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&part);
+                        last_err = e.into_message();
+                    }
+                }
+            }
+
+            BinHostSyncReport {
+                repo: repo.name.to_string(),
+                uri: http_uris[0].clone(),
+                status: BinHostSyncStatus::Failed(last_err),
+            }
+        })
+        .collect()
+}
+
+/// Formats a `SystemTime` as an HTTP IMF-fixdate (`Day, DD Mon YYYY HH:MM:SS GMT`).
+fn format_http_date(time: SystemTime) -> Option<String> {
+    const WD: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MON: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let days = (secs / 86_400).cast_signed();
+    let sod = secs % 86_400;
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+
+    // Civil date from Unix days (Howard Hinnant's algorithm, pure integer arithmetic).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097).cast_unsigned();
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe.cast_signed() + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    let wday = WD[usize::try_from(days.rem_euclid(7)).ok()?];
+    let mon = MON[usize::try_from(m.saturating_sub(1)).ok()?.min(11)];
+    Some(format!(
+        "{wday}, {d:02} {mon} {year:04} {hh:02}:{mm:02}:{ss:02} GMT"
+    ))
 }
 
 enum AttemptError {
@@ -745,7 +925,7 @@ mod tests {
         std::os::unix::fs::symlink(&profile, root.join("etc/portage/make.profile")).unwrap();
         fs::write(
             root.join("etc/portage/make.conf"),
-            "GENTOO_MIRRORS=\"https://distfiles.gentoo.org/\"\n",
+            "GENTOO_MIRRORS=\"https://distfiles.gentoo.org/ https://mirrors.bfsu.edu.cn/gentoo/\"\n",
         )
         .unwrap();
 
@@ -764,6 +944,8 @@ mod tests {
         assert_eq!(
             urls,
             vec![
+                "https://mirrors.bfsu.edu.cn/gentoo/distfiles/32/hello-2.12.3.tar.gz",
+                "https://mirrors.bfsu.edu.cn/gentoo/distfiles/hello-2.12.3.tar.gz",
                 "https://distfiles.gentoo.org/distfiles/32/hello-2.12.3.tar.gz",
                 "https://distfiles.gentoo.org/distfiles/hello-2.12.3.tar.gz",
                 "https://ftpmirror.gnu.org/gnu/hello/hello-2.12.3.tar.gz",

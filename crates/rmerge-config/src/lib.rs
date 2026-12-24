@@ -16,7 +16,9 @@ use thiserror::Error;
 
 pub use license::LicenseGroups;
 pub use profile::ProfileStack;
-pub use repos_conf::{BinRepoConfig, RepoConfig, ReposConfig};
+pub use repos_conf::{
+    BinRepoConfig, RepoConfig, ReposConfig, is_official_gentoo_host, prioritize_mirrors,
+};
 pub use user_rules::{AtomRule, UserRules};
 
 /// Default CLI options parsed from `EMERGE_DEFAULT_OPTS` in `/etc/portage/make.conf`.
@@ -28,7 +30,11 @@ pub struct EmergeDefaultOpts {
     pub ask: bool,
     pub verbose: bool,
     pub with_bdeps: bool,
+    pub usepkg: bool,
+    pub usepkgonly: bool,
     pub getbinpkg: bool,
+    pub getbinpkgonly: bool,
+    pub binpkg_respect_use: Option<bool>,
     pub buildpkg: bool,
     pub keep_going: bool,
     pub usepkg_exclude: Vec<Atom>,
@@ -146,7 +152,6 @@ impl PortageConfig {
     /// Loads full Portage configuration from `paths`.
     pub fn load(paths: PortagePaths) -> Result<Self, ConfigError> {
         let repos = ReposConfig::load(&paths)?;
-        let binrepos = repos_conf::load_binrepos(&paths)?;
         let profile = ProfileStack::load(&paths, &repos)?;
 
         // Start from profile make.defaults, then layer /etc/portage/make.conf incrementally.
@@ -174,6 +179,8 @@ impl PortageConfig {
             "INSTALL_MASK",
             "EMERGE_DEFAULT_OPTS",
             "GENTOO_MIRRORS",
+            "PORTAGE_BINHOST",
+            "BINPKG_GPG_VERIFY_GPG_DIR",
             "MAKEOPTS",
             "DISTDIR",
             "PKGDIR",
@@ -196,6 +203,9 @@ impl PortageConfig {
                 }
             }
         }
+
+        let binrepos =
+            repos_conf::load_binrepos(&paths, vars.get("PORTAGE_BINHOST").map(String::as_str))?;
 
         let rules = UserRules::load(&paths.etc_portage())?;
 
@@ -368,11 +378,22 @@ impl PortageConfig {
         self.vars.get(name).map(String::as_str)
     }
 
-    pub fn gentoo_mirrors(&self) -> Vec<&str> {
-        self.vars
+    /// Returns configured `GENTOO_MIRRORS` ordered with third-party/regional mirrors
+    /// prioritized ahead of official Gentoo hosts (`distfiles.gentoo.org`, `*.gentoo.org`).
+    pub fn gentoo_mirrors(&self) -> Vec<String> {
+        let raw: Vec<&str> = self
+            .vars
             .get("GENTOO_MIRRORS")
             .map(|s| s.split_whitespace().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        prioritize_mirrors(&raw)
+    }
+
+    /// Directory containing `OpenPGP` keys for verifying signed GPKG binary packages.
+    pub fn binpkg_gpg_dir(&self) -> PathBuf {
+        self.vars
+            .get("BINPKG_GPG_VERIFY_GPG_DIR")
+            .map_or_else(|| self.paths.etc_portage().join("gnupg"), PathBuf::from)
     }
 
     /// Evaluates whether a package is masked by profile or `/etc/portage/package.mask`
@@ -494,6 +515,14 @@ impl PortageConfig {
         pkg_keywords
             .iter()
             .any(|k| !k.starts_with('~') && !k.starts_with('-') && accepted.contains(&k.as_str()))
+    }
+
+    /// Returns true if `cpv` is excluded from local `--usepkg` binary package installation.
+    pub fn is_usepkg_excluded(&self, cpv: &Cpv, slot: &Slot, repo: Option<&str>) -> bool {
+        self.emerge_defaults
+            .usepkg_exclude
+            .iter()
+            .any(|a| a.matches_pkg(cpv, slot, repo))
     }
 
     /// Returns true if `cpv` is excluded from binary package installation by `EMERGE_DEFAULT_OPTS`.
@@ -826,8 +855,20 @@ fn parse_emerge_default_opts(opts: &str) -> EmergeDefaultOpts {
             out.verbose = true;
         } else if matches!(tok, "--with-bdeps" | "--with-bdeps=y") {
             out.with_bdeps = true;
+        } else if matches!(tok, "--usepkg" | "-k") {
+            out.usepkg = true;
+        } else if matches!(tok, "--usepkgonly" | "-K") {
+            out.usepkgonly = true;
+            out.usepkg = true;
         } else if matches!(tok, "--getbinpkg" | "-g") {
             out.getbinpkg = true;
+        } else if matches!(tok, "--getbinpkgonly" | "-G") {
+            out.getbinpkgonly = true;
+            out.getbinpkg = true;
+        } else if matches!(tok, "--binpkg-respect-use" | "--binpkg-respect-use=y") {
+            out.binpkg_respect_use = Some(true);
+        } else if tok == "--binpkg-respect-use=n" {
+            out.binpkg_respect_use = Some(false);
         } else if matches!(tok, "--buildpkg" | "-b") {
             out.buildpkg = true;
         } else if matches!(tok, "--keep-going" | "--keep-going=y") {

@@ -14,7 +14,10 @@ use rmerge_fetch::{
 use rmerge_merge::merge_image;
 use rmerge_pms::dep::{flatten_active_items, parse_req_use, parse_src_uri};
 use rmerge_pms::{Atom, Cpv, Manifest};
-use rmerge_repo::binpkg::{BinHostIndex, read_binpkg_metadata, unpack_binpkg_image};
+use rmerge_repo::binpkg::{
+    BinHostIndex, SignatureStatus, read_binpkg_metadata, unpack_binpkg_image,
+    update_local_packages_index, verify_gpkg_signature,
+};
 use rmerge_repo::crypto::compute_file_digests;
 use rmerge_repo::{GpkgBuilder, RepoIndex, Vdb, WorldFile};
 use rmerge_solver::{MergePlan, PlannedAction};
@@ -40,6 +43,8 @@ pub enum EngineError {
     Merge(#[from] rmerge_merge::MergeError),
     #[error("repo error: {0}")]
     Repo(#[from] rmerge_repo::RepoError),
+    #[error("binary package required (--usepkgonly/--getbinpkgonly) but unavailable for {0}")]
+    BinPkgRequired(String),
 }
 
 /// Execution options for applying a resolved `MergePlan` with DAG build concurrency.
@@ -50,6 +55,11 @@ pub struct ExecuteOptions {
     pub download: DownloadOptions,
     pub fetchonly: bool,
     pub oneshot: bool,
+    pub usepkg: bool,
+    pub usepkgonly: bool,
+    pub getbinpkg: bool,
+    pub getbinpkgonly: bool,
+    pub binpkg_respect_use: bool,
     pub buildpkg: bool,
     pub run_tests: bool,
     pub quiet: bool,
@@ -64,43 +74,15 @@ impl Default for ExecuteOptions {
             download: DownloadOptions::default(),
             fetchonly: false,
             oneshot: false,
+            usepkg: false,
+            usepkgonly: false,
+            getbinpkg: false,
+            getbinpkgonly: false,
+            binpkg_respect_use: true,
             buildpkg: false,
             run_tests: false,
             quiet: false,
             keep_work: false,
-        }
-    }
-}
-
-/// Ensures remote binhost `Packages` indexes are cached locally under
-/// `${ROOT}/var/cache/edb/binhost/<uri>/Packages` when missing.
-pub fn ensure_binhost_indexes(config: &PortageConfig, download: &DownloadOptions, quiet: bool) {
-    let edb_binhost = config.paths.root.join("var/cache/edb/binhost");
-    for repo in config.binrepos.values() {
-        if repo
-            .location
-            .as_ref()
-            .is_some_and(|l| l.join("Packages").is_file())
-        {
-            continue;
-        }
-        let Some(stripped) = repo
-            .sync_uri
-            .strip_prefix("https://")
-            .or_else(|| repo.sync_uri.strip_prefix("http://"))
-        else {
-            continue;
-        };
-        let rel = stripped.trim_end_matches('/');
-        let dest = edb_binhost.join(rel).join("Packages");
-        if dest.is_file() {
-            continue;
-        }
-        let url = format!("{}/Packages", repo.sync_uri.trim_end_matches('/'));
-        if let Err(e) = fetch_url_to_file(&url, &dest, download)
-            && !quiet
-        {
-            eprintln!("  ! binhost index {url}: {e}");
         }
     }
 }
@@ -146,6 +128,7 @@ pub fn execute_plan(
     }
 
     // Load matching binhost metadata for any actions marked `is_binpkg`.
+    let local_only = (opts.usepkg || opts.usepkgonly) && !opts.getbinpkg && !opts.getbinpkgonly;
     let binpkg_cpvs: FxHashSet<String> = plan
         .actions
         .iter()
@@ -155,7 +138,7 @@ pub fn execute_plan(
     let binhost = if binpkg_cpvs.is_empty() {
         BinHostIndex::default()
     } else {
-        BinHostIndex::load_for_cpvs(config, &binpkg_cpvs)
+        BinHostIndex::load_for_cpvs_with_mode(config, &binpkg_cpvs, !local_only)
     };
 
     if opts.fetchonly {
@@ -398,6 +381,10 @@ fn build_and_merge_single(
         return Ok(report);
     }
 
+    if opts.usepkgonly || opts.getbinpkgonly {
+        return Err(EngineError::BinPkgRequired(action.cpv.to_string()));
+    }
+
     // Source fallback: if this action originally targeted a binpkg, ensure its distfiles are fetched.
     if action.is_binpkg && !distfile_names.is_empty() {
         let manifest = fs::read_to_string(record.manifest_path(repo_root))
@@ -441,15 +428,46 @@ fn build_and_merge_single(
             .pkgdir
             .join(record.cpv.category.as_str())
             .join(record.cpv.package.as_str())
-            .join(format!("{}.gpkg.tar", record.cpv.pf()));
-        let mut builder = GpkgBuilder::new(&record.cpv.pf(), None);
+            .join(format!("{}-1.gpkg.tar", record.cpv.pf()));
+        let mut builder = GpkgBuilder::new(&record.cpv.pf(), Some(1));
+        let mut use_sorted: Vec<&str> = action
+            .use_state
+            .enabled
+            .iter()
+            .map(compact_str::CompactString::as_str)
+            .collect();
+        use_sorted.sort_unstable();
         builder.add_metadata("PF", record.cpv.pf().into_bytes());
         builder.add_metadata("SLOT", record.meta.slot.to_string().into_bytes());
         builder.add_metadata("EAPI", record.meta.eapi.to_string().into_bytes());
+        builder.add_metadata("BUILD_ID", b"1".to_vec());
+        builder.add_metadata("repository", record.repo.as_bytes().to_vec());
+        builder.add_metadata("USE", use_sorted.join(" ").into_bytes());
+        builder.add_metadata(
+            "IUSE",
+            record
+                .meta
+                .iuse
+                .iter()
+                .map(compact_str::CompactString::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .into_bytes(),
+        );
+        if !record.meta.rdepend.is_empty() {
+            builder.add_metadata("RDEPEND", record.meta.rdepend.as_bytes().to_vec());
+        }
         if !env_bz2.is_empty() {
             builder.add_metadata("environment.bz2", env_bz2.clone());
         }
         builder.build(&build_dirs.image, &gpkg_out)?;
+        let _ = update_local_packages_index(
+            &config.pkgdir,
+            record,
+            &gpkg_out,
+            &action.use_state,
+            Some(1),
+        );
     }
 
     // Serialized atomic merge + VDB commit gate (prevents any filesystem/VDB races).
@@ -491,38 +509,91 @@ fn fetch_binpkg_only(
     pb: &ProgressBar,
     t: Text,
 ) -> Option<PathBuf> {
-    let candidates =
-        binhost.find_all_matching(&action.cpv, &action.use_state.enabled, &action.iuse);
-    for entry in candidates {
-        let rel_path = entry.path.clone().unwrap_or_else(|| {
-            format!(
-                "{}/{}/{}.gpkg.tar",
-                record.cpv.category,
-                record.cpv.package,
-                record.cpv.pf()
-            )
-        });
-        let local_pkg = config.pkgdir.join(&rel_path);
+    let local_only = (opts.usepkg || opts.usepkgonly) && !opts.getbinpkg && !opts.getbinpkgonly;
+    let candidates = binhost.find_all_matching_opts(
+        &action.cpv,
+        Some(&action.slot),
+        &action.use_state.enabled,
+        &action.iuse,
+        opts.binpkg_respect_use,
+        local_only,
+    );
+    let force_sig = config.has_feature("getbinpkg-force-signature");
+    let global_req_sig = config.has_feature("binpkg-request-signature") || force_sig;
 
-        if !local_pkg.is_file() {
-            let Some(binrepo) = config.binrepos.get(entry.binrepo.as_str()) else {
-                continue;
-            };
-            let url = format!(
-                "{}/{}",
-                binrepo.sync_uri.trim_end_matches('/'),
-                rel_path.trim_start_matches('/')
-            );
-            pb.set_message(format!("{} {}", t.fetching(), action.cpv));
-            if let Err(e) = fetch_url_to_file(&url, &local_pkg, &opts.download) {
-                if !opts.quiet {
-                    eprintln!("  ! binpkg {url}: {e}");
+    for entry in candidates {
+        let rel_path = entry.default_rel_path();
+        let binrepo = config.binrepos.get(entry.binrepo.as_str());
+
+        // Prefer existing local archive (`binrepo.location` or `${PKGDIR}`), zero network!
+        let mut local_pkg = entry.local_file.clone().filter(|p| p.is_file());
+        if local_pkg.is_none() {
+            if let Some(loc) = binrepo.and_then(|b| b.location.as_ref()) {
+                let p = loc.join(&rel_path);
+                if p.is_file() {
+                    local_pkg = Some(p);
                 }
-                continue;
+            }
+            if local_pkg.is_none() {
+                let p = config.pkgdir.join(&rel_path);
+                if p.is_file() {
+                    local_pkg = Some(p);
+                }
             }
         }
 
-        if let Ok(digests) = compute_file_digests(&local_pkg) {
+        // Download from binrepo's mirror-prioritized `sync_uris` if not cached locally.
+        if local_pkg.is_none() {
+            if local_only {
+                continue;
+            }
+            let mut base_uris: Vec<String> = Vec::new();
+            if let Some(b) = binrepo {
+                base_uris.extend(b.sync_uris.iter().cloned());
+            }
+            if let Some(u) = &entry.uri
+                && !base_uris.contains(u)
+            {
+                base_uris.push(u.clone());
+            }
+            let base_uris = rmerge_config::prioritize_mirrors(&base_uris);
+
+            // Write to `binrepo.location` if writable, otherwise `${PKGDIR}`.
+            let target_path = binrepo
+                .and_then(|b| b.location.as_ref())
+                .filter(|loc| fs::create_dir_all(loc).is_ok())
+                .map_or_else(|| config.pkgdir.join(&rel_path), |loc| loc.join(&rel_path));
+
+            for base in &base_uris {
+                if !(base.starts_with("https://") || base.starts_with("http://")) {
+                    continue;
+                }
+                let url = format!(
+                    "{}/{}",
+                    base.trim_end_matches('/'),
+                    rel_path.trim_start_matches('/')
+                );
+                pb.set_message(format!("{} {}", t.fetching(), action.cpv));
+                match fetch_url_to_file(&url, &target_path, &opts.download) {
+                    Ok(_) => {
+                        local_pkg = Some(target_path.clone());
+                        break;
+                    }
+                    Err(e) => {
+                        if !opts.quiet {
+                            eprintln!("  ! binpkg {url}: {e}");
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(pkg_path) = local_pkg else {
+            continue;
+        };
+
+        // Verify binpkg checksum (SIZE / BLAKE2B / SHA512 / MD5) against Packages index.
+        if let Ok(digests) = compute_file_digests(&pkg_path) {
             let bad = (entry.size > 0 && digests.size != entry.size)
                 || entry
                     .blake2b
@@ -537,12 +608,51 @@ fn fetch_binpkg_only(
                     .as_deref()
                     .is_some_and(|e| !digests.md5.eq_ignore_ascii_case(e));
             if bad {
-                let _ = fs::remove_file(&local_pkg);
+                if !opts.quiet {
+                    eprintln!("  ! binpkg checksum mismatch: {}", pkg_path.display());
+                }
+                let _ = fs::remove_file(&pkg_path);
                 continue;
             }
         }
 
-        return Some(local_pkg);
+        // OpenPGP signature verification for GPKG when enabled on binrepo or FEATURES.
+        let need_sig = entry.binrepo != "local"
+            && (binrepo.is_some_and(|b| b.verify_signature) || global_req_sig)
+            && !config.has_feature("-binpkg-request-signature");
+        if need_sig && pkg_path.to_string_lossy().ends_with(".gpkg.tar") {
+            match verify_gpkg_signature(&pkg_path, &config.binpkg_gpg_dir()) {
+                SignatureStatus::Verified => {}
+                SignatureStatus::Invalid(msg) => {
+                    if !opts.quiet {
+                        eprintln!("  ! binpkg GPG signature INVALID for {}: {msg}", record.cpv);
+                    }
+                    let _ = fs::remove_file(&pkg_path);
+                    continue;
+                }
+                SignatureStatus::Unsigned => {
+                    if force_sig {
+                        if !opts.quiet {
+                            eprintln!(
+                                "  ! binpkg {} is unsigned (getbinpkg-force-signature)",
+                                record.cpv
+                            );
+                        }
+                        continue;
+                    }
+                }
+                SignatureStatus::KeyringUnavailable(msg) => {
+                    if force_sig {
+                        if !opts.quiet {
+                            eprintln!("  ! binpkg GPG keyring unavailable: {msg}");
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        return Some(pkg_path);
     }
     None
 }

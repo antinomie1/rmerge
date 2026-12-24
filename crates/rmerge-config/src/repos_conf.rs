@@ -25,13 +25,74 @@ pub struct ReposConfig {
     pub repos: IndexMap<CompactString, RepoConfig>,
 }
 
-/// Binary repository configuration from `/etc/portage/binrepos.conf`.
+/// Returns true if `url` points at an official Gentoo / upstream host rather than a third-party mirror.
+pub fn is_official_gentoo_host(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("rsync://"))
+        .or_else(|| url.strip_prefix("ftp://"))
+        .unwrap_or(url);
+    let host = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "gentoo.org"
+        || host.ends_with(".gentoo.org")
+        || host == "gentoozh.org"
+        || host.ends_with(".gentoozh.org")
+}
+
+/// Stable-sorts URIs so third-party/regional mirrors always take precedence over official hosts
+/// while preserving the user's configured order within each tier.
+pub fn prioritize_mirrors<S: AsRef<str>>(urls: &[S]) -> Vec<String> {
+    let mut mirrors = Vec::with_capacity(urls.len());
+    let mut official = Vec::new();
+    for u in urls {
+        let s = u.as_ref().trim();
+        if s.is_empty() {
+            continue;
+        }
+        if is_official_gentoo_host(s) {
+            if !official.iter().any(|x| x == s) {
+                official.push(s.to_owned());
+            }
+        } else if !mirrors.iter().any(|x| x == s) {
+            mirrors.push(s.to_owned());
+        }
+    }
+    mirrors.extend(official);
+    mirrors
+}
+
+/// Binary repository configuration from `/etc/portage/binrepos.conf` or `PORTAGE_BINHOST`.
 #[derive(Debug, Clone)]
 pub struct BinRepoConfig {
     pub name: CompactString,
-    pub sync_uri: String,
+    /// Ordered candidate sync URIs (third-party mirrors prioritized ahead of official URIs).
+    pub sync_uris: Vec<String>,
     pub location: Option<PathBuf>,
     pub priority: i32,
+    pub verify_signature: bool,
+    pub fetchcommand: Option<String>,
+}
+
+impl BinRepoConfig {
+    /// Primary (highest-priority mirror) sync URI for this binrepo.
+    pub fn primary_uri(&self) -> &str {
+        self.sync_uris.first().map_or("", String::as_str)
+    }
+
+    /// True if the primary sync URI is a third-party/regional mirror rather than official Gentoo.
+    pub fn is_mirror(&self) -> bool {
+        self.sync_uris
+            .first()
+            .is_some_and(|u| !is_official_gentoo_host(u))
+    }
 }
 
 impl ReposConfig {
@@ -149,11 +210,36 @@ impl ReposConfig {
 
 pub fn load_binrepos(
     paths: &PortagePaths,
+    portage_binhost: Option<&str>,
 ) -> Result<IndexMap<CompactString, BinRepoConfig>, ConfigError> {
     let mut raw: IndexMap<String, Vec<(String, String)>> = IndexMap::new();
+
+    // Load system default `/usr/share/portage/config/binrepos.conf` first (e.g. `[DEFAULT] verify-signature`).
+    let sys_default = paths
+        .config_root
+        .join("usr/share/portage/config/binrepos.conf");
+    if sys_default.exists() {
+        load_ini_path(&sys_default, &mut raw)?;
+    }
+
     let dir = paths.etc_portage().join("binrepos.conf");
     if dir.exists() {
         load_ini_path(&dir, &mut raw)?;
+    }
+
+    let mut default_verify_sig = false;
+    let mut default_fetchcommand: Option<String> = None;
+    if let Some(defaults) = raw.get("DEFAULT") {
+        for (k, v) in defaults {
+            match k.as_str() {
+                "verify-signature" => {
+                    default_verify_sig =
+                        matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1");
+                }
+                "fetchcommand" if !v.is_empty() => default_fetchcommand = Some(v.clone()),
+                _ => {}
+            }
+        }
     }
 
     let mut out = IndexMap::new();
@@ -161,35 +247,83 @@ pub fn load_binrepos(
         if section == "DEFAULT" {
             continue;
         }
-        let mut sync_uri = None;
+        let mut raw_uris: Vec<String> = Vec::new();
         let mut location = None;
         let mut priority = 0;
+        let mut verify_signature = default_verify_sig;
+        let mut fetchcommand = default_fetchcommand.clone();
         for (k, v) in pairs {
             match k.as_str() {
-                "sync-uri" => sync_uri = Some(v),
-                "location" => location = Some(PathBuf::from(v)),
+                "sync-uri" => {
+                    raw_uris = v.split_whitespace().map(ToOwned::to_owned).collect();
+                }
+                "location" if !v.is_empty() => location = Some(PathBuf::from(v)),
                 "priority" => {
                     if let Ok(p) = v.parse::<i32>() {
                         priority = p;
                     }
                 }
+                "verify-signature" => {
+                    verify_signature =
+                        matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1");
+                }
+                "fetchcommand" if !v.is_empty() => fetchcommand = Some(v),
                 _ => {}
             }
         }
-        if let Some(uri) = sync_uri {
+        let sync_uris = prioritize_mirrors(&raw_uris);
+        if !sync_uris.is_empty() {
             let name = CompactString::new(&section);
             out.insert(
                 name.clone(),
                 BinRepoConfig {
                     name,
-                    sync_uri: uri,
+                    sync_uris,
                     location,
                     priority,
+                    verify_signature,
+                    fetchcommand,
                 },
             );
         }
     }
-    out.sort_by(|_, a, _, b| b.priority.cmp(&a.priority));
+
+    // Legacy `PORTAGE_BINHOST` from `make.conf` or environment (space-separated URIs).
+    if let Some(binhost_str) = portage_binhost {
+        let raw_list: Vec<&str> = binhost_str.split_whitespace().collect();
+        let prioritized = prioritize_mirrors(&raw_list);
+        for (idx, uri) in prioritized.into_iter().enumerate() {
+            let already = out.values().any(|r| {
+                r.sync_uris
+                    .iter()
+                    .any(|u| u.trim_end_matches('/') == uri.trim_end_matches('/'))
+            });
+            if already {
+                continue;
+            }
+            let name = CompactString::from(format!("portage-binhost-{}", idx + 1));
+            out.insert(
+                name.clone(),
+                BinRepoConfig {
+                    name,
+                    sync_uris: vec![uri],
+                    location: None,
+                    // Legacy PORTAGE_BINHOST sits below explicit positive-priority binrepos
+                    // while still preferring mirrors over official hosts.
+                    priority: -i32::try_from(idx).unwrap_or(1000) - 1,
+                    verify_signature: default_verify_sig,
+                    fetchcommand: default_fetchcommand.clone(),
+                },
+            );
+        }
+    }
+
+    // Sort by: (1) descending explicit priority, (2) third-party mirror before official Gentoo host.
+    out.sort_by(|_, a, _, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.is_mirror().cmp(&a.is_mirror()))
+    });
     Ok(out)
 }
 

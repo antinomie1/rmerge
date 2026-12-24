@@ -49,6 +49,10 @@ rmerge -pvuDN @world
 # Download distfiles / binpkgs only (with GLEP 75 mirrors and Manifest verification)
 rmerge -fv sys-apps/ripgrep
 
+# Install from binary packages only (`-G` remote binhosts, `-K` local PKGDIR) or sync binhost indexes
+rmerge -Gv sys-apps/ripgrep
+rmerge --sync-binhosts
+
 # Install with confirmation, parallel builds, multi-threaded downloads, and GPKG output
 rmerge -avb -j4 -l8 --fetch-jobs 4 --download-threads 4 sys-apps/ripgrep
 

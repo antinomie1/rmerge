@@ -24,7 +24,10 @@ pub(crate) fn build_merge_plan(
     opts: &SolveOptions,
 ) -> MergePlan {
     let target_keys: FxHashSet<CompactString> = targets.iter().map(Atom::key).collect();
-    let use_binhost = opts.getbinpkg || config.has_feature("getbinpkg");
+    let allow_remote_binhost =
+        opts.getbinpkg || opts.getbinpkgonly || config.has_feature("getbinpkg");
+    let allow_local_binpkg = opts.usepkg || opts.usepkgonly || allow_remote_binhost;
+    let local_only = (opts.usepkg || opts.usepkgonly) && !allow_remote_binhost;
 
     // 1. Collect all resolved records and determine which need action (merge/upgrade/reinstall).
     let mut selected_by_key: FxHashMap<CompactString, Vec<SolverPkg>> = FxHashMap::default();
@@ -112,6 +115,7 @@ pub(crate) fn build_merge_plan(
                 iuse: rec.meta.iuse.clone(),
                 old_use,
                 is_binpkg: false,
+                binpkg_repo: None,
                 build_deps: Vec::new(),
             },
         );
@@ -127,18 +131,32 @@ pub(crate) fn build_merge_plan(
         Vec::new()
     };
 
-    // 1c. Tag surviving planned actions with matching binhost packages (fast filtered scan).
-    if use_binhost && !actions_map.is_empty() {
+    // 1c. Tag surviving planned actions with matching local/remote binhost packages.
+    if allow_local_binpkg && !actions_map.is_empty() {
         let needed_cpvs: FxHashSet<String> =
             actions_map.values().map(|a| a.cpv.to_string()).collect();
-        let binhost = BinHostIndex::load_for_cpvs(config, &needed_cpvs);
+        let binhost = BinHostIndex::load_for_cpvs_with_mode(config, &needed_cpvs, !local_only);
         for action in actions_map.values_mut() {
-            if !config.is_binpkg_excluded(&action.cpv, &action.slot, Some(&action.repo))
-                && binhost
-                    .find_matching(&action.cpv, &action.use_state.enabled, &action.iuse)
-                    .is_some()
+            let excluded = if local_only {
+                config.is_usepkg_excluded(&action.cpv, &action.slot, Some(&action.repo))
+            } else {
+                config.is_binpkg_excluded(&action.cpv, &action.slot, Some(&action.repo))
+            };
+            if !excluded
+                && let Some(matched) = binhost
+                    .find_all_matching_opts(
+                        &action.cpv,
+                        Some(&action.slot),
+                        &action.use_state.enabled,
+                        &action.iuse,
+                        opts.binpkg_respect_use,
+                        local_only,
+                    )
+                    .into_iter()
+                    .next()
             {
                 action.is_binpkg = true;
+                action.binpkg_repo = Some(matched.binrepo.clone());
             }
         }
     }
