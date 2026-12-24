@@ -232,3 +232,82 @@ fn merge_image_enforces_install_mask_and_omits_from_contents() {
     assert!(!contents.contains("/usr/share/man"));
     assert!(!contents.contains("/usr/share/doc"));
 }
+
+#[test]
+fn ebuild_binary_pkg_ignores_non_archive_unpack_and_supports_newenvd_stdin() {
+    let root_dir = tempdir().unwrap();
+    let root = root_dir.path();
+    let repo_dir = root.join("var/db/repos/testrepo");
+    let dist_dir = root.join("var/cache/distfiles");
+
+    write_file(
+        &root.join("etc/portage/repos.conf/testrepo.conf"),
+        &format!(
+            "[DEFAULT]\nmain-repo = testrepo\n\n[testrepo]\nlocation = {}\n",
+            repo_dir.display()
+        ),
+    );
+    write_file(
+        &root.join("etc/portage/make.conf"),
+        &format!(
+            "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\nPORTAGE_TMPDIR=\"{}\"\nDISTDIR=\"{}\"\nPKGDIR=\"{}\"\n",
+            root.join("var/tmp").display(),
+            dist_dir.display(),
+            root.join("var/cache/binpkgs").display(),
+        ),
+    );
+    write_file(&dist_dir.join("rawbin-1.0-amd64"), "#!/bin/sh\necho raw\n");
+    write_file(&dist_dir.join("rawbin-1.0-LICENSE"), "BSD-2\n");
+
+    let ebuild_path = repo_dir.join("app-misc/rawbin/rawbin-1.0.ebuild");
+    write_file(
+        &ebuild_path,
+        r#"EAPI=8
+DESCRIPTION="Raw prebuilt binary with default unpack/configure/compile"
+SLOT="0"
+KEYWORDS="amd64"
+S="${WORKDIR}"
+
+src_install() {
+    newbin "${DISTDIR}/${P}-${ARCH}" rawbin
+    newdoc "${DISTDIR}/${P}-LICENSE" LICENSE
+    newenvd - 50rawbin <<<"RAWBIN_ENABLED=1"
+}
+"#,
+    );
+
+    let config = PortageConfig::load(PortagePaths::new(root, root)).unwrap();
+    let vdb = Vdb::default();
+    let record = EbuildRecord {
+        repo: "testrepo".into(),
+        cpv: "app-misc/rawbin-1.0".parse::<Cpv>().unwrap(),
+        meta: Md5Cache {
+            eapi: Eapi::Eapi8,
+            slot: Slot::default(),
+            keywords: vec!["amd64".into()],
+            ..Md5Cache::default()
+        },
+    };
+    let eff_use = rmerge_config::EffectiveUse::default();
+    let mut runner = EbuildRunner::new(&config, &vdb);
+    runner.enable_sandbox = false;
+    let distfiles = vec![
+        "rawbin-1.0-amd64".to_owned(),
+        "rawbin-1.0-LICENSE".to_owned(),
+    ];
+    let (dirs, _env) = runner
+        .build_package(&record, &repo_dir, &eff_use, &distfiles, false)
+        .unwrap();
+
+    assert!(dirs.image.join("usr/bin/rawbin").is_file());
+    assert!(
+        dirs.image
+            .join("usr/share/doc/rawbin-1.0/LICENSE")
+            .is_file()
+    );
+    assert_eq!(
+        fs::read_to_string(dirs.image.join("etc/env.d/50rawbin")).unwrap(),
+        "RAWBIN_ENABLED=1\n"
+    );
+    dirs.cleanup().unwrap();
+}

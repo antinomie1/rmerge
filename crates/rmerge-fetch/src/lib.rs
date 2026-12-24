@@ -36,12 +36,26 @@ pub struct DistfileTask {
     pub filename: String,
     pub urls: Vec<String>,
     pub manifest: Option<rmerge_pms::ManifestEntry>,
+    /// `RESTRICT="mirror"`: do not query `GENTOO_MIRRORS`; fetch from upstream `SRC_URI` only.
+    pub mirror_restricted: bool,
+    /// `RESTRICT="primaryuri"`: try upstream `SRC_URI` before `GENTOO_MIRRORS`.
+    pub primary_uri: bool,
 }
 
 /// Builds `DistfileTask` entries from parsed `SRC_URI` filenames and a package's `Manifest`.
 pub fn build_distfile_tasks(
     entries: &[&SrcUriEntry],
     manifest: Option<&Manifest>,
+) -> Vec<DistfileTask> {
+    build_distfile_tasks_with_restrict(entries, manifest, false, false)
+}
+
+/// Builds `DistfileTask` entries honoring `RESTRICT="mirror"` and `RESTRICT="primaryuri"`.
+pub fn build_distfile_tasks_with_restrict(
+    entries: &[&SrcUriEntry],
+    manifest: Option<&Manifest>,
+    mirror_restricted: bool,
+    primary_uri: bool,
 ) -> Vec<DistfileTask> {
     let mut tasks: Vec<DistfileTask> = Vec::new();
     for entry in entries {
@@ -50,12 +64,16 @@ pub fn build_distfile_tasks(
             .find(|t| t.filename == entry.filename.as_str())
         {
             existing.urls.push(entry.url.clone());
+            existing.mirror_restricted |= mirror_restricted;
+            existing.primary_uri |= primary_uri;
         } else {
             let m = manifest.and_then(|m| m.find_dist(&entry.filename).cloned());
             tasks.push(DistfileTask {
                 filename: entry.filename.to_string(),
                 urls: vec![entry.url.clone()],
                 manifest: m,
+                mirror_restricted,
+                primary_uri,
             });
         }
     }

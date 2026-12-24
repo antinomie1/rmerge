@@ -8,10 +8,11 @@ use indicatif::{ProgressBar, ProgressStyle};
 use rmerge_config::PortageConfig;
 use rmerge_ebuild::EbuildRunner;
 use rmerge_fetch::{
-    DistfileTask, DownloadOptions, build_distfile_tasks, fetch_distfiles, fetch_url_to_file,
+    DistfileTask, DownloadOptions, build_distfile_tasks_with_restrict, fetch_distfiles,
+    fetch_url_to_file,
 };
 use rmerge_merge::merge_image;
-use rmerge_pms::dep::{flatten_active_items, parse_src_uri};
+use rmerge_pms::dep::{flatten_active_items, parse_req_use, parse_src_uri};
 use rmerge_pms::{Atom, Cpv, Manifest};
 use rmerge_repo::binpkg::{BinHostIndex, read_binpkg_metadata, unpack_binpkg_image};
 use rmerge_repo::crypto::compute_file_digests;
@@ -133,22 +134,14 @@ pub fn execute_plan(
         return Ok(());
     }
 
-    let pb = if opts.quiet {
-        ProgressBar::hidden()
-    } else {
-        let bar = ProgressBar::new(plan.actions.len() as u64);
-        bar.set_style(
-            ProgressStyle::with_template("  [{bar:28.cyan/blue}] {pos}/{len} {msg}")
-                .unwrap_or_else(|_| ProgressStyle::default_bar())
-                .progress_chars("##-"),
-        );
-        bar
-    };
-
     // Stage 1: Collect & prefetch distfiles only for actions building from source.
+    // Run `fetch_distfiles` BEFORE creating the build ProgressBar so `MultiProgress`
+    // exclusively owns stderr during downloads with zero bar collision.
     let (all_tasks, per_action_distfiles) = collect_plan_distfiles(plan, index)?;
     if !all_tasks.is_empty() {
-        pb.set_message(format!("{} ({})", t.fetching(), all_tasks.len()));
+        if !opts.quiet {
+            eprintln!("== {} ({})", t.fetching(), all_tasks.len());
+        }
         fetch_distfiles(&all_tasks, config, &opts.download)?;
     }
 
@@ -166,18 +159,30 @@ pub fn execute_plan(
     };
 
     if opts.fetchonly {
+        let dummy_pb = ProgressBar::hidden();
         for action in &plan.actions {
             if action.is_binpkg {
                 let record = index
                     .versions_for(&action.cpv.key())
                     .find(|r| r.cpv == action.cpv && r.repo == action.repo)
                     .ok_or_else(|| EngineError::MissingRecord(action.cpv.to_string()))?;
-                let _ = fetch_binpkg_only(action, record, config, &binhost, opts, &pb, t);
+                let _ = fetch_binpkg_only(action, record, config, &binhost, opts, &dummy_pb, t);
             }
         }
-        pb.finish_with_message(t.done().to_owned());
         return Ok(());
     }
+
+    let pb = if opts.quiet {
+        ProgressBar::hidden()
+    } else {
+        let bar = ProgressBar::new(plan.actions.len() as u64);
+        bar.set_style(
+            ProgressStyle::with_template("  [{bar:28.cyan/blue}] {pos}/{len} {msg}")
+                .unwrap_or_else(|_| ProgressStyle::default_bar())
+                .progress_chars("##-"),
+        );
+        bar
+    };
 
     // Stage 2: Build DAG readiness graph from `PlannedAction::build_deps`.
     let n = plan.actions.len();
@@ -249,7 +254,7 @@ pub fn execute_plan(
 
     let final_state = state.into_inner().expect("scheduler mutex poisoned");
     if let Some(err) = final_state.failed {
-        pb.abandon();
+        pb.finish_and_clear();
         return Err(err);
     }
 
@@ -401,7 +406,14 @@ fn build_and_merge_single(
         if let Ok(src_ast) = parse_src_uri(&record.meta.src_uri) {
             let mut active = Vec::new();
             flatten_active_items(&src_ast, |f| action.use_state.is_enabled(f), &mut active);
-            let tasks = build_distfile_tasks(&active, manifest.as_ref());
+            let (mirror_restricted, primary_uri) =
+                eval_restrict_flags(&record.meta.restrict, |f| action.use_state.is_enabled(f));
+            let tasks = build_distfile_tasks_with_restrict(
+                &active,
+                manifest.as_ref(),
+                mirror_restricted,
+                primary_uri,
+            );
             if !tasks.is_empty() {
                 fetch_distfiles(&tasks, config, &opts.download)?;
             }
@@ -628,7 +640,14 @@ fn collect_plan_distfiles(
             let manifest = fs::read_to_string(record.manifest_path(repo_root))
                 .ok()
                 .and_then(|s| Manifest::parse(&s).ok());
-            let tasks = build_distfile_tasks(&active_uris, manifest.as_ref());
+            let (mirror_restricted, primary_uri) =
+                eval_restrict_flags(&record.meta.restrict, |f| action.use_state.is_enabled(f));
+            let tasks = build_distfile_tasks_with_restrict(
+                &active_uris,
+                manifest.as_ref(),
+                mirror_restricted,
+                primary_uri,
+            );
             for task in tasks {
                 names.push(task.filename.clone());
                 if !action.is_binpkg && !all_tasks.iter().any(|t| t.filename == task.filename) {
@@ -640,6 +659,26 @@ fn collect_plan_distfiles(
     }
 
     Ok((all_tasks, per_action))
+}
+
+/// Extracts active `mirror` / `primaryuri` tokens from `RESTRICT` (honoring USE conditionals).
+fn eval_restrict_flags<F>(restrict: &str, use_enabled: F) -> (bool, bool)
+where
+    F: Fn(&str) -> bool + Copy,
+{
+    if restrict.trim().is_empty() {
+        return (false, false);
+    }
+    if let Ok(ast) = parse_req_use(restrict) {
+        let mut active = Vec::new();
+        flatten_active_items(&ast, use_enabled, &mut active);
+        let mirror = active.iter().any(|t| !t.negated && t.flag == "mirror");
+        let primaryuri = active.iter().any(|t| !t.negated && t.flag == "primaryuri");
+        return (mirror, primaryuri);
+    }
+    let mirror = restrict.split_whitespace().any(|t| t == "mirror");
+    let primaryuri = restrict.split_whitespace().any(|t| t == "primaryuri");
+    (mirror, primaryuri)
 }
 
 fn read_load_average_1m() -> Option<f64> {

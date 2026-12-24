@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use blake2::{Blake2b512, Digest};
@@ -45,12 +46,34 @@ impl Default for DownloadOptions {
 
 pub(crate) fn build_http_agent(timeout_secs: u64) -> Agent {
     Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15.min(timeout_secs))))
+        .timeout_resolve(Some(Duration::from_secs(10.min(timeout_secs))))
+        .timeout_connect(Some(Duration::from_secs(10.min(timeout_secs))))
         .timeout_recv_response(Some(Duration::from_secs(timeout_secs)))
-        .timeout_recv_body(Some(Duration::from_secs(timeout_secs.max(60))))
+        .timeout_per_read(Some(Duration::from_secs(timeout_secs)))
+        .timeout_per_write(Some(Duration::from_secs(timeout_secs)))
         .user_agent("Wget/1.25.0")
         .build()
         .into()
+}
+
+fn build_probe_agent(timeout_secs: u64) -> Agent {
+    Agent::config_builder()
+        .timeout_resolve(Some(Duration::from_secs(5.min(timeout_secs))))
+        .timeout_connect(Some(Duration::from_secs(5.min(timeout_secs))))
+        .timeout_recv_response(Some(Duration::from_secs(10.min(timeout_secs))))
+        .timeout_per_read(Some(Duration::from_secs(10.min(timeout_secs))))
+        .http_status_as_error(false)
+        .user_agent("Wget/1.25.0")
+        .build()
+        .into()
+}
+
+fn extract_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host_port = rest.split('/').next()?;
+    (!host_port.is_empty()).then(|| host_port.to_ascii_lowercase())
 }
 
 /// Computes the Gentoo GLEP 75 `filename-hash BLAKE2B 8` two-hex-digit subdirectory prefix.
@@ -60,28 +83,38 @@ pub fn glep75_prefix(filename: &str) -> String {
 }
 
 /// Expands `GENTOO_MIRRORS` (GLEP 75 hashed + flat layout) and `SRC_URI` (including
-/// `mirror://<group>/<path>` via `profiles/thirdpartymirrors`) into ordered candidate URLs.
+/// `mirror://<group>/<path>` via `profiles/thirdpartymirrors`) into ordered candidate URLs,
+/// honoring `RESTRICT="mirror"` and `RESTRICT="primaryuri"`.
 pub fn expand_distfile_urls(task: &DistfileTask, config: &PortageConfig) -> Vec<String> {
-    let mut urls = Vec::new();
     let hash_dir = glep75_prefix(&task.filename);
+    let mut mirror_urls = Vec::new();
+    let mut upstream_urls = Vec::new();
 
-    // 1. User `GENTOO_MIRRORS` from `/etc/portage/make.conf`: try GLEP 75 hashed layout first,
-    //    then flat layout (for overlays such as gentoo-zh).
-    for mirror in config.gentoo_mirrors() {
-        let base = mirror.trim_end_matches('/');
-        if base.ends_with("/distfiles") {
-            push_unique(&mut urls, format!("{base}/{hash_dir}/{}", task.filename));
-            push_unique(&mut urls, format!("{base}/{}", task.filename));
-        } else {
-            push_unique(
-                &mut urls,
-                format!("{base}/distfiles/{hash_dir}/{}", task.filename),
-            );
-            push_unique(&mut urls, format!("{base}/distfiles/{}", task.filename));
+    if !task.mirror_restricted {
+        // User `GENTOO_MIRRORS` from `/etc/portage/make.conf`: try GLEP 75 hashed layout first,
+        // then flat layout (for overlays such as gentoo-zh).
+        for mirror in config.gentoo_mirrors() {
+            let base = mirror.trim_end_matches('/');
+            if base.ends_with("/distfiles") {
+                push_unique(
+                    &mut mirror_urls,
+                    format!("{base}/{hash_dir}/{}", task.filename),
+                );
+                push_unique(&mut mirror_urls, format!("{base}/{}", task.filename));
+            } else {
+                push_unique(
+                    &mut mirror_urls,
+                    format!("{base}/distfiles/{hash_dir}/{}", task.filename),
+                );
+                push_unique(
+                    &mut mirror_urls,
+                    format!("{base}/distfiles/{}", task.filename),
+                );
+            }
         }
     }
 
-    // 2. Upstream `SRC_URI` URLs (expanding `mirror://<group>/<path>` via `thirdpartymirrors`).
+    // Upstream `SRC_URI` URLs (expanding `mirror://<group>/<path>` via `thirdpartymirrors`).
     for raw_url in &task.urls {
         if let Some(rest) = raw_url.strip_prefix("mirror://") {
             if let Some((group, rel_path)) = rest.split_once('/')
@@ -90,16 +123,26 @@ pub fn expand_distfile_urls(task: &DistfileTask, config: &PortageConfig) -> Vec<
                 for b in bases {
                     let base = b.trim_end_matches('/');
                     if group == "gentoo" {
-                        push_unique(&mut urls, format!("{base}/{hash_dir}/{rel_path}"));
+                        push_unique(&mut upstream_urls, format!("{base}/{hash_dir}/{rel_path}"));
                     }
-                    push_unique(&mut urls, format!("{base}/{rel_path}"));
+                    push_unique(&mut upstream_urls, format!("{base}/{rel_path}"));
                 }
             }
         } else if raw_url.starts_with("https://") || raw_url.starts_with("http://") {
-            push_unique(&mut urls, raw_url.clone());
+            push_unique(&mut upstream_urls, raw_url.clone());
         }
     }
 
+    let mut urls = Vec::with_capacity(mirror_urls.len() + upstream_urls.len());
+    if task.primary_uri {
+        for u in upstream_urls.into_iter().chain(mirror_urls) {
+            push_unique(&mut urls, u);
+        }
+    } else {
+        for u in mirror_urls.into_iter().chain(upstream_urls) {
+            push_unique(&mut urls, u);
+        }
+    }
     urls
 }
 
@@ -140,6 +183,7 @@ pub fn fetch_distfiles(
         multi.set_draw_target(indicatif::ProgressDrawTarget::hidden());
     }
 
+    let dead_hosts: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.concurrent_files.max(1))
         .build()
@@ -151,7 +195,7 @@ pub fn fetch_distfiles(
     pool.install(|| {
         tasks
             .par_iter()
-            .map(|task| fetch_one(task, config, opts, &multi))
+            .map(|task| fetch_one(task, config, opts, &multi, &dead_hosts))
             .collect()
     })
 }
@@ -179,13 +223,13 @@ pub fn fetch_url_to_file(
         .unwrap_or("download");
     let part = dest.with_extension("rmerge_part");
     let agent = build_http_agent(opts.timeout_secs);
+    let probe_agent = build_probe_agent(opts.timeout_secs);
     let downloaded =
-        download_best_strategy(&agent, url, &part, label, opts, &multi).map_err(|reason| {
-            FetchError::DownloadFailed {
+        download_best_strategy(&agent, &probe_agent, url, &part, label, opts, &multi, None)
+            .map_err(|e| FetchError::DownloadFailed {
                 filename: dest.display().to_string(),
-                reason,
-            }
-        })?;
+                reason: e.into_message(),
+            })?;
     fs::rename(&part, dest).map_err(|source| FetchError::Io {
         path: dest.to_path_buf(),
         source,
@@ -193,11 +237,26 @@ pub fn fetch_url_to_file(
     Ok(downloaded)
 }
 
+enum AttemptError {
+    NotFound(String),
+    HostUnreachable(String),
+    Transfer(String),
+}
+
+impl AttemptError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound(s) | Self::HostUnreachable(s) | Self::Transfer(s) => s,
+        }
+    }
+}
+
 fn fetch_one(
     task: &DistfileTask,
     config: &PortageConfig,
     opts: &DownloadOptions,
     multi: &MultiProgress,
+    dead_hosts: &Mutex<HashSet<String>>,
 ) -> Result<PathBuf, FetchError> {
     let distdir = &config.distdir;
     let dest = distdir.join(&task.filename);
@@ -218,13 +277,51 @@ fn fetch_one(
     }
 
     let candidates = expand_distfile_urls(task, config);
+    let upstream_hosts: HashSet<String> =
+        task.urls.iter().filter_map(|u| extract_host(u)).collect();
     let part_path = distdir.join(format!("{}.__rmerge_part__", task.filename));
     let agent = build_http_agent(opts.timeout_secs);
+    let probe_agent = build_probe_agent(opts.timeout_secs);
     let mut last_err = String::from("no candidate URLs");
 
+    let probe_bar = if opts.show_progress && !multi.is_hidden() {
+        let b = multi.add(ProgressBar::new_spinner());
+        b.set_style(
+            ProgressStyle::with_template("  {spinner:.cyan} {msg}")
+                .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+        );
+        b.enable_steady_tick(Duration::from_millis(120));
+        Some(b)
+    } else {
+        None
+    };
+
     for url in &candidates {
-        match download_best_strategy(&agent, url, &part_path, &task.filename, opts, multi) {
+        let host = extract_host(url);
+        if let Some(h) = &host
+            && !upstream_hosts.contains(h)
+            && dead_hosts.lock().is_ok_and(|g| g.contains(h))
+        {
+            continue;
+        }
+        if let Some(pb) = &probe_bar {
+            pb.set_message(format!("{} <- {url}", task.filename));
+        }
+
+        match download_best_strategy(
+            &agent,
+            &probe_agent,
+            url,
+            &part_path,
+            &task.filename,
+            opts,
+            multi,
+            probe_bar.as_ref(),
+        ) {
             Ok(_) => {
+                if let Some(pb) = &probe_bar {
+                    pb.finish_and_clear();
+                }
                 if let Some(entry) = &task.manifest {
                     match verify_manifest_entry(&part_path, entry) {
                         Ok(_) => {
@@ -257,7 +354,19 @@ fn fetch_one(
                     return Ok(dest);
                 }
             }
-            Err(e) => {
+            Err(AttemptError::NotFound(e)) => {
+                last_err = e;
+            }
+            Err(AttemptError::HostUnreachable(e)) => {
+                if let Some(h) = host
+                    && !upstream_hosts.contains(&h)
+                    && let Ok(mut g) = dead_hosts.lock()
+                {
+                    g.insert(h);
+                }
+                last_err = e;
+            }
+            Err(AttemptError::Transfer(e)) => {
                 emit_status(
                     multi,
                     opts.show_progress,
@@ -273,58 +382,110 @@ fn fetch_one(
         }
     }
 
+    if let Some(pb) = probe_bar {
+        pb.finish_and_clear();
+    }
+
     Err(FetchError::DownloadFailed {
         filename: task.filename.clone(),
         reason: last_err,
     })
 }
 
-/// Probes `HEAD` for `Accept-Ranges: bytes` + `Content-Length`; uses parallel segmented writes
-/// (`FileExt::write_all_at`) when large enough, otherwise falls back to resumable single-stream.
+enum ProbeResult {
+    Segmented(u64),
+    SingleStream,
+    NotFound(u16),
+    HostError(String),
+}
+
+/// Probes `HEAD` for `Accept-Ranges: bytes` + `Content-Length`; fails fast on 404/403/timeout
+/// without sending a duplicate `GET`, and uses parallel segmented writes when large enough.
+#[allow(clippy::too_many_arguments)]
 fn download_best_strategy(
     agent: &Agent,
+    probe_agent: &Agent,
     url: &str,
     part_path: &Path,
     label: &str,
     opts: &DownloadOptions,
     multi: &MultiProgress,
-) -> Result<u64, String> {
-    if opts.threads_per_file > 1
-        && let Some(total_len) = probe_range_support(agent, url)
-        && total_len >= opts.segment_threshold_bytes
-    {
-        emit_status(
-            multi,
-            opts.show_progress,
-            &format!(
-                "  {} [{}T] {url}",
-                "->".if_supports_color(Stream::Stderr, |s| s.style(Style::new().cyan().bold())),
-                opts.threads_per_file
-            ),
-        );
-        if download_segmented(url, part_path, total_len, label, opts, multi).is_ok() {
-            return Ok(total_len);
+    probe_bar: Option<&ProgressBar>,
+) -> Result<u64, AttemptError> {
+    if opts.threads_per_file > 1 {
+        match probe_range_support(probe_agent, url, opts.segment_threshold_bytes) {
+            ProbeResult::Segmented(total_len) => {
+                if let Some(pb) = probe_bar {
+                    pb.finish_and_clear();
+                }
+                emit_status(
+                    multi,
+                    opts.show_progress,
+                    &format!(
+                        "  {} [{}T] {url}",
+                        "->".if_supports_color(Stream::Stderr, |s| {
+                            s.style(Style::new().cyan().bold())
+                        }),
+                        opts.threads_per_file
+                    ),
+                );
+                match download_segmented(url, part_path, total_len, label, opts, multi) {
+                    Ok(()) => return Ok(total_len),
+                    Err(e) => {
+                        emit_status(
+                            multi,
+                            opts.show_progress,
+                            &format!(
+                                "  {} segmented download failed ({e}), falling back to single stream...",
+                                "!".if_supports_color(Stream::Stderr, |s| {
+                                    s.style(Style::new().yellow())
+                                })
+                            ),
+                        );
+                    }
+                }
+            }
+            ProbeResult::SingleStream => {}
+            ProbeResult::NotFound(code) => {
+                return Err(AttemptError::NotFound(format!("http status: {code}")));
+            }
+            ProbeResult::HostError(msg) => {
+                return Err(AttemptError::HostUnreachable(msg));
+            }
         }
     }
-    download_single_stream(agent, url, part_path, label, opts, multi)
+    download_single_stream(agent, url, part_path, label, opts, multi, probe_bar)
 }
 
-fn probe_range_support(agent: &Agent, url: &str) -> Option<u64> {
-    let resp = agent.head(url).call().ok()?;
-    let accept_ranges = resp
-        .headers()
-        .get("accept-ranges")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !accept_ranges.eq_ignore_ascii_case("bytes") {
-        return None;
+fn probe_range_support(probe_agent: &Agent, url: &str, threshold: u64) -> ProbeResult {
+    let resp = match probe_agent.head(url).call() {
+        Ok(r) => r,
+        Err(e) => return ProbeResult::HostError(e.to_string()),
+    };
+    let code = resp.status().as_u16();
+    match code {
+        200 | 206 => {
+            let accept_ranges = resp
+                .headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if accept_ranges.eq_ignore_ascii_case("bytes")
+                && let Some(len) = resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                && len >= threshold
+            {
+                return ProbeResult::Segmented(len);
+            }
+            ProbeResult::SingleStream
+        }
+        405 | 501 => ProbeResult::SingleStream,
+        404 | 410 => ProbeResult::NotFound(code),
+        _ => ProbeResult::HostError(format!("http status: {code}")),
     }
-    let len = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())?;
-    (len > 0).then_some(len)
 }
 
 fn make_byte_bar(
@@ -472,14 +633,18 @@ fn download_single_stream(
     label: &str,
     opts: &DownloadOptions,
     multi: &MultiProgress,
-) -> Result<u64, String> {
+    probe_bar: Option<&ProgressBar>,
+) -> Result<u64, AttemptError> {
     let existing_len = fs::metadata(part_path).map_or(0, |m| m.len());
     let mut req = agent.get(url);
     if existing_len > 0 {
         req = req.header("Range", &format!("bytes={existing_len}-"));
     }
 
-    let resp = req.call().map_err(|e| e.to_string())?;
+    let resp = req.call().map_err(|e| match &e {
+        ureq::Error::StatusCode(404 | 410) => AttemptError::NotFound(e.to_string()),
+        _ => AttemptError::HostUnreachable(e.to_string()),
+    })?;
     let status = resp.status();
     let append = status == 206 && existing_len > 0;
     let content_len = resp
@@ -489,6 +654,9 @@ fn download_single_stream(
         .and_then(|s| s.parse::<u64>().ok());
     let total = content_len.map(|c| if append { existing_len + c } else { c });
 
+    if let Some(pb) = probe_bar {
+        pb.finish_and_clear();
+    }
     emit_status(
         multi,
         opts.show_progress,
@@ -502,9 +670,9 @@ fn download_single_stream(
         OpenOptions::new()
             .append(true)
             .open(part_path)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| AttemptError::Transfer(e.to_string()))?
     } else {
-        File::create(part_path).map_err(|e| e.to_string())?
+        File::create(part_path).map_err(|e| AttemptError::Transfer(e.to_string()))?
     };
 
     let pb = make_byte_bar(multi, total, label, opts.show_progress);
@@ -518,19 +686,20 @@ fn download_single_stream(
     loop {
         let n = reader.read(&mut buf).map_err(|e| {
             pb.finish_and_clear();
-            e.to_string()
+            AttemptError::Transfer(e.to_string())
         })?;
         if n == 0 {
             break;
         }
         file.write_all(&buf[..n]).map_err(|e| {
             pb.finish_and_clear();
-            e.to_string()
+            AttemptError::Transfer(e.to_string())
         })?;
         copied += n as u64;
         pb.inc(n as u64);
     }
-    file.flush().map_err(|e| e.to_string())?;
+    file.flush()
+        .map_err(|e| AttemptError::Transfer(e.to_string()))?;
     pb.finish();
     Ok(if append {
         existing_len + copied
@@ -588,6 +757,8 @@ mod tests {
                 "https://upstream.example/hello-2.12.3.tar.gz".to_owned(),
             ],
             manifest: None,
+            mirror_restricted: false,
+            primary_uri: false,
         };
         let urls = expand_distfile_urls(&task, &cfg);
         assert_eq!(
@@ -599,6 +770,28 @@ mod tests {
                 "https://ftp.gnu.org/gnu/hello/hello-2.12.3.tar.gz",
                 "https://upstream.example/hello-2.12.3.tar.gz",
             ]
+        );
+
+        let mirror_restricted = DistfileTask {
+            mirror_restricted: true,
+            ..task.clone()
+        };
+        assert_eq!(
+            expand_distfile_urls(&mirror_restricted, &cfg),
+            vec![
+                "https://ftpmirror.gnu.org/gnu/hello/hello-2.12.3.tar.gz",
+                "https://ftp.gnu.org/gnu/hello/hello-2.12.3.tar.gz",
+                "https://upstream.example/hello-2.12.3.tar.gz",
+            ]
+        );
+
+        let primary_uri = DistfileTask {
+            primary_uri: true,
+            ..task
+        };
+        assert_eq!(
+            expand_distfile_urls(&primary_uri, &cfg)[0],
+            "https://ftpmirror.gnu.org/gnu/hello/hello-2.12.3.tar.gz"
         );
     }
 

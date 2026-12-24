@@ -6,9 +6,15 @@ set -o pipefail
 
 # --- Output & Fatal Error Helpers ---
 einfo() { printf ' * %s\n' "$*"; }
+einfon() { printf ' * %s' "$*"; }
+elog() { printf ' * %s\n' "$*"; }
 ewarn() { printf ' * WARN: %s\n' "$*" >&2; }
+eqawarn() { printf ' * QA: %s\n' "$*" >&2; }
 eerror() { printf ' * ERROR: %s\n' "$*" >&2; }
 ebegin() { printf ' * %s ...\n' "$*"; }
+debug-print() { :; }
+debug-print-function() { :; }
+debug-print-section() { :; }
 eend() {
     local ret="${1:-0}"
     shift 2>/dev/null || true
@@ -102,6 +108,10 @@ use() {
     else
         [[ "$neg" -eq 1 ]]
     fi
+}
+
+use_if_iuse() {
+    in_iuse "$1" && use "$1"
 }
 
 usev() {
@@ -202,6 +212,15 @@ ver_replacing() {
     return 1
 }
 
+get_libdir() {
+    local abi="${ABI:-${DEFAULT_ABI:-amd64}}"
+    local var="LIBDIR_${abi}"
+    printf '%s\n' "${!var:-lib64}"
+}
+
+docompress() { :; }
+dostrip() { :; }
+
 # --- Fast IPC-Backed Package Queries ---
 has_version() {
     local flag=""
@@ -251,6 +270,21 @@ keepdir() {
     done
 }
 
+# Internal helper for `new*` commands: supports `-` to read from stdin (PMS EAPI 8).
+_rmerge_new_install() {
+    local dest_dir="$1" src="$2" newname="$3"
+    shift 3
+    install -d "${RMERGE_DIROPTS[@]}" "$dest_dir" || die "mkdir $dest_dir failed"
+    if [[ "$src" == "-" ]]; then
+        local tmp="${T}/._rmerge_stdin_${$}_${RANDOM}"
+        cat > "$tmp" || die "failed reading stdin for ${newname}"
+        install "$@" "$tmp" "${dest_dir}/${newname}" || { rm -f "$tmp"; die "install stdin -> ${newname} failed"; }
+        rm -f "$tmp"
+    else
+        install "$@" "$src" "${dest_dir}/${newname}" || die "install ${src} -> ${newname} failed"
+    fi
+}
+
 dobin() {
     local dest="${ED%/}/${RMERGE_DESTTREE#/}/bin"
     install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "dobin mkdir failed"
@@ -264,15 +298,11 @@ dosbin() {
 }
 
 newbin() {
-    local dest="${ED%/}/${RMERGE_DESTTREE#/}/bin"
-    install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "newbin mkdir failed"
-    install "${RMERGE_EXEOPTS[@]}" "$1" "$dest/$2" || die "newbin failed"
+    _rmerge_new_install "${ED%/}/${RMERGE_DESTTREE#/}/bin" "$1" "$2" "${RMERGE_EXEOPTS[@]}"
 }
 
 newsbin() {
-    local dest="${ED%/}/${RMERGE_DESTTREE#/}/sbin"
-    install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "newsbin mkdir failed"
-    install "${RMERGE_EXEOPTS[@]}" "$1" "$dest/$2" || die "newsbin failed"
+    _rmerge_new_install "${ED%/}/${RMERGE_DESTTREE#/}/sbin" "$1" "$2" "${RMERGE_EXEOPTS[@]}"
 }
 
 doins() {
@@ -291,9 +321,7 @@ doins() {
 }
 
 newins() {
-    local dest="${ED%/}/${RMERGE_INSDESTTREE#/}"
-    install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "newins mkdir failed"
-    install "${RMERGE_INSOPTS[@]}" "$1" "$dest/$2" || die "newins failed"
+    _rmerge_new_install "${ED%/}/${RMERGE_INSDESTTREE#/}" "$1" "$2" "${RMERGE_INSOPTS[@]}"
 }
 
 doexe() {
@@ -303,21 +331,27 @@ doexe() {
 }
 
 newexe() {
-    local dest="${ED%/}/${RMERGE_EXEDESTTREE#/}"
-    install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "newexe mkdir failed"
-    install "${RMERGE_EXEOPTS[@]}" "$1" "$dest/$2" || die "newexe failed"
+    _rmerge_new_install "${ED%/}/${RMERGE_EXEDESTTREE#/}" "$1" "$2" "${RMERGE_EXEOPTS[@]}"
 }
 
 dolib.so() {
-    local dest="${ED%/}/${RMERGE_DESTTREE#/}/lib64"
+    local dest="${ED%/}/${RMERGE_DESTTREE#/}/$(get_libdir)"
     install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "dolib.so mkdir failed"
     install -m0755 "$@" "$dest/" || die "dolib.so failed"
 }
 
+newlib.so() {
+    _rmerge_new_install "${ED%/}/${RMERGE_DESTTREE#/}/$(get_libdir)" "$1" "$2" -m0755
+}
+
 dolib.a() {
-    local dest="${ED%/}/${RMERGE_DESTTREE#/}/lib64"
+    local dest="${ED%/}/${RMERGE_DESTTREE#/}/$(get_libdir)"
     install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "dolib.a mkdir failed"
     install -m0644 "$@" "$dest/" || die "dolib.a failed"
+}
+
+newlib.a() {
+    _rmerge_new_install "${ED%/}/${RMERGE_DESTTREE#/}/$(get_libdir)" "$1" "$2" -m0644
 }
 
 doheader() {
@@ -348,6 +382,83 @@ dodoc() {
     else
         install -m0644 "$@" "$dest/" || die "dodoc failed"
     fi
+}
+
+newdoc() {
+    _rmerge_new_install "${ED%/}/usr/share/doc/${PF}/${RMERGE_DOCDESTTREE#/}" "$1" "$2" -m0644
+}
+
+doenvd() {
+    local dest="${ED%/}/etc/env.d"
+    install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "doenvd mkdir failed"
+    install -m0644 "$@" "$dest/" || die "doenvd failed"
+}
+
+newenvd() {
+    _rmerge_new_install "${ED%/}/etc/env.d" "$1" "$2" -m0644
+}
+
+doconfd() {
+    local dest="${ED%/}/etc/conf.d"
+    install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "doconfd mkdir failed"
+    install -m0644 "$@" "$dest/" || die "doconfd failed"
+}
+
+newconfd() {
+    _rmerge_new_install "${ED%/}/etc/conf.d" "$1" "$2" -m0644
+}
+
+doinitd() {
+    local dest="${ED%/}/etc/init.d"
+    install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "doinitd mkdir failed"
+    install -m0755 "$@" "$dest/" || die "doinitd failed"
+}
+
+newinitd() {
+    _rmerge_new_install "${ED%/}/etc/init.d" "$1" "$2" -m0755
+}
+
+doman() {
+    local lang="" f base sec dest
+    while [[ "${1:-}" == -i18n=* ]]; do
+        lang="${1#-i18n=}"
+        shift
+    done
+    for f in "$@"; do
+        base="$(basename "$f")"
+        sec="${base##*.}"
+        dest="${ED%/}/usr/share/man${lang:+/$lang}/man${sec}"
+        install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "doman mkdir failed"
+        install -m0644 "$f" "$dest/" || die "doman failed"
+    done
+}
+
+newman() {
+    local src="$1" newname="$2"
+    local sec="${newname##*.}"
+    _rmerge_new_install "${ED%/}/usr/share/man/man${sec}" "$src" "$newname" -m0644
+}
+
+doinfo() {
+    local dest="${ED%/}/usr/share/info"
+    install -d "${RMERGE_DIROPTS[@]}" "$dest" || die "doinfo mkdir failed"
+    install -m0644 "$@" "$dest/" || die "doinfo failed"
+}
+
+einstalldocs() {
+    local d
+    if [[ -n "${DOCS:-}" ]]; then
+        for d in "${DOCS[@]}"; do
+            [[ -e "$d" ]] && dodoc -r "$d"
+        done
+    else
+        for d in README* ChangeLog AUTHORS NEWS TODO CHANGES THANKS BUGS FAQ CREDITS CHANGELOG; do
+            if [[ -f "$d" && -s "$d" ]]; then
+                dodoc "$d"
+            fi
+        done
+    fi
+    return 0
 }
 
 dosym() {
@@ -383,7 +494,7 @@ fowners() {
 
 # --- Unpack, Patch, Configure & Build Helpers ---
 unpack() {
-    local f src
+    local f src lower
     for f in "$@"; do
         if [[ "$f" == /* || "$f" == ./* ]]; then
             src="$f"
@@ -391,19 +502,29 @@ unpack() {
             src="${DISTDIR}/${f}"
         fi
         [[ -f "$src" ]] || die "unpack: missing archive ${src}"
-        case "$src" in
-            *.tar.gz|*.tgz) tar -xzf "$src" || die "unpack $src failed" ;;
-            *.tar.bz2|*.tbz2) tar -xjf "$src" || die "unpack $src failed" ;;
+        lower="${src,,}"
+        case "$lower" in
+            *.tar.gz|*.tgz|*.tar.z) tar -xzf "$src" || die "unpack $src failed" ;;
+            *.tar.bz2|*.tbz2|*.tbz) tar -xjf "$src" || die "unpack $src failed" ;;
             *.tar.xz|*.txz) tar -xJf "$src" || die "unpack $src failed" ;;
             *.tar.zst) tar --zstd -xf "$src" || die "unpack $src failed" ;;
+            *.tar.lzma) tar --lzma -xf "$src" || die "unpack $src failed" ;;
+            *.tar.lz) tar --lzip -xf "$src" || die "unpack $src failed" ;;
             *.tar) tar -xf "$src" || die "unpack $src failed" ;;
-            *.zip) unzip -qo "$src" || die "unpack $src failed" ;;
-            *.gz) gzip -dc "$src" > "$(basename "$src" .gz)" || die "unpack $src failed" ;;
-            *.bz2) bzip2 -dc "$src" > "$(basename "$src" .bz2)" || die "unpack $src failed" ;;
-            *.xz) xz -dc "$src" > "$(basename "$src" .xz)" || die "unpack $src failed" ;;
-            *) die "unpack: unsupported archive format ${src}" ;;
+            *.zip|*.jar) unzip -qo "$src" || die "unpack $src failed" ;;
+            *.7z) 7z x -y "$src" >/dev/null || die "unpack $src failed" ;;
+            *.deb|*.a) ar x "$src" || die "unpack $src failed" ;;
+            *.gz) gzip -dc "$src" > "$(basename "${src%.*}")" || die "unpack $src failed" ;;
+            *.bz2) bzip2 -dc "$src" > "$(basename "${src%.*}")" || die "unpack $src failed" ;;
+            *.xz) xz -dc "$src" > "$(basename "${src%.*}")" || die "unpack $src failed" ;;
+            *.zst) zstd -dc "$src" > "$(basename "${src%.*}")" || die "unpack $src failed" ;;
+            *)
+                # PMS Section 12.3.13: unrecognized formats MUST warn and be ignored (non-fatal).
+                ewarn "unpack: ${src}: file format not recognized. Ignoring."
+                ;;
         esac
     done
+    return 0
 }
 
 eapply() {
@@ -489,28 +610,43 @@ EXPORT_FUNCTIONS() {
 }
 
 # --- Default PMS Phase Functions ---
-default_src_unpack() { [[ -n "${A:-}" ]] && unpack ${A}; }
+default_src_unpack() {
+    if [[ -n "${A:-}" ]]; then
+        unpack ${A}
+    fi
+    return 0
+}
 default_src_prepare() {
     if [[ -n "${PATCHES:-}" ]]; then
         eapply "${PATCHES[@]}"
     fi
     eapply_user
+    return 0
 }
-default_src_configure() { [[ -x "${ECONF_SOURCE:-.}/configure" ]] && econf; }
-default_src_compile() { [[ -f Makefile || -f GNUmakefile || -f makefile ]] && emake; }
+default_src_configure() {
+    if [[ -x "${ECONF_SOURCE:-.}/configure" ]]; then
+        econf
+    fi
+    return 0
+}
+default_src_compile() {
+    if [[ -f Makefile || -f GNUmakefile || -f makefile ]]; then
+        emake
+    fi
+    return 0
+}
 default_src_test() {
     if [[ -f Makefile || -f GNUmakefile || -f makefile ]]; then
         emake check 2>/dev/null || emake test 2>/dev/null || true
     fi
+    return 0
 }
 default_src_install() {
     if [[ -f Makefile || -f GNUmakefile || -f makefile ]]; then
         emake DESTDIR="${D}" install
     fi
-    local d
-    for d in README* ChangeLog AUTHORS NEWS TODO CHANGES THANKS BUGS; do
-        [[ -f "$d" && -s "$d" ]] && dodoc "$d"
-    done
+    einstalldocs
+    return 0
 }
 
 default() {

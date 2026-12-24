@@ -29,11 +29,15 @@ pub enum EbuildError {
         #[source]
         source: std::io::Error,
     },
-    #[error("ebuild phase '{phase}' failed for {cpv} with exit code {code}")]
+    #[error(
+        "ebuild phase '{phase}' failed for {cpv} with exit code {code}\n  log: {log_path}{log_tail}"
+    )]
     PhaseFailed {
         cpv: String,
         phase: String,
         code: i32,
+        log_path: PathBuf,
+        log_tail: String,
     },
     #[error("sandbox error: {0}")]
     Sandbox(String),
@@ -328,8 +332,17 @@ impl<'a> EbuildRunner<'a> {
         let pr = format!("r{}", record.cpv.version.revision_digits());
         let pvr = record.cpv.version.to_string();
         let s_dir = dirs.work.join(&p);
+        let arch = self.config.var("ARCH").unwrap_or("amd64").trim();
+        let default_abi = self.config.var("DEFAULT_ABI").unwrap_or(arch).trim();
 
         cmd.env("EAPI", record.meta.eapi.to_string())
+            .env("ARCH", arch)
+            .env("ABI", self.config.var("ABI").unwrap_or(default_abi).trim())
+            .env("DEFAULT_ABI", default_abi)
+            .env(
+                "LIBDIR_amd64",
+                self.config.var("LIBDIR_amd64").unwrap_or("lib64"),
+            )
             .env("CATEGORY", record.cpv.category.as_str())
             .env("PN", record.cpv.package.as_str())
             .env("PV", &pv)
@@ -340,6 +353,8 @@ impl<'a> EbuildRunner<'a> {
             .env("SLOT", record.meta.slot.to_string())
             .env("USE", use_list.join(" "))
             .env("A", distfiles.join(" "))
+            .env("MERGE_TYPE", "source")
+            .env("PORTAGE_TMPDIR", &self.config.tmpdir)
             .env("WORKDIR", &dirs.work)
             .env("S", &s_dir)
             .env("D", format!("{}/", dirs.image.display()))
@@ -406,10 +421,25 @@ impl<'a> EbuildRunner<'a> {
         })?;
 
         if !status.success() {
+            let log_path = dirs.build_log_path();
+            let log_tail = fs::read_to_string(&log_path)
+                .ok()
+                .map(|raw| {
+                    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+                    let start = lines.len().saturating_sub(20);
+                    if start < lines.len() {
+                        format!("\n{}", lines[start..].join("\n"))
+                    } else {
+                        String::new()
+                    }
+                })
+                .unwrap_or_default();
             return Err(EbuildError::PhaseFailed {
                 cpv: record.cpv.to_string(),
                 phase: phase.func_name().to_owned(),
                 code: status.code().unwrap_or(-1),
+                log_path,
+                log_tail,
             });
         }
 
