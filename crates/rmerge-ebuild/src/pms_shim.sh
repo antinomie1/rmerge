@@ -561,6 +561,13 @@ eapply_user() {
 econf() {
     local cfg="${ECONF_SOURCE:-.}/configure"
     [[ -x "$cfg" ]] || die "econf: ${cfg} not executable"
+    local -a extra=()
+    local help_out
+    help_out="$("$cfg" --help 2>&1 || true)"
+    [[ "$help_out" == *"--libdir="* ]] && extra+=(--libdir="/usr/$(get_libdir)")
+    [[ "$help_out" == *"--datarootdir="* ]] && extra+=(--datarootdir=/usr/share)
+    [[ "$help_out" == *"--docdir="* ]] && extra+=(--docdir="/usr/share/doc/${PF}")
+    [[ "$help_out" == *"--htmldir="* ]] && extra+=(--htmldir="/usr/share/doc/${PF}/html")
     "$cfg" \
         --prefix=/usr \
         --build="${CBUILD:-${CHOST:-x86_64-pc-linux-gnu}}" \
@@ -570,6 +577,7 @@ econf() {
         --datadir=/usr/share \
         --sysconfdir=/etc \
         --localstatedir=/var/lib \
+        "${extra[@]}" \
         "$@" || die "econf failed"
 }
 

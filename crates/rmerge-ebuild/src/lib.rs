@@ -387,26 +387,42 @@ impl<'a> EbuildRunner<'a> {
                     .join(record.cpv.category.as_str()),
             );
 
-        // Pass compiler & build flags from PortageConfig.
-        for var in [
-            "CFLAGS",
-            "CXXFLAGS",
-            "FCFLAGS",
-            "FFLAGS",
-            "LDFLAGS",
-            "MAKEOPTS",
-            "CHOST",
-            "CBUILD",
-            "CTARGET",
-            "CC",
-            "CXX",
-            "AR",
-            "RANLIB",
-            "NM",
-            "PKG_CONFIG",
-        ] {
-            if let Some(val) = self.config.var(var) {
-                cmd.env(var, val);
+        // Pass compiler, multilib ABI/LIBDIR, and profile variables from PortageConfig.
+        for (k, v) in &self.config.vars {
+            let export = matches!(
+                k.as_str(),
+                "CFLAGS"
+                    | "CXXFLAGS"
+                    | "FCFLAGS"
+                    | "FFLAGS"
+                    | "LDFLAGS"
+                    | "MAKEOPTS"
+                    | "CHOST"
+                    | "CBUILD"
+                    | "CTARGET"
+                    | "CC"
+                    | "CXX"
+                    | "AR"
+                    | "RANLIB"
+                    | "NM"
+                    | "PKG_CONFIG"
+                    | "MULTILIB_ABIS"
+                    | "DEFAULT_ABI"
+                    | "ABI"
+                    | "SYMLINK_LIB"
+                    | "IUSE_IMPLICIT"
+                    | "USE_EXPAND"
+                    | "USE_EXPAND_IMPLICIT"
+                    | "USE_EXPAND_UNPREFIXED"
+                    | "USE_EXPAND_HIDDEN"
+            ) || k.starts_with("LIBDIR_")
+                || k.starts_with("CHOST_")
+                || k.starts_with("CFLAGS_")
+                || k.starts_with("CXXFLAGS_")
+                || k.starts_with("LDFLAGS_")
+                || k.starts_with("ABI_");
+            if export {
+                cmd.env(k, v);
             }
         }
 

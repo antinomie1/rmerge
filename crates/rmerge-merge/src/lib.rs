@@ -204,6 +204,9 @@ pub fn merge_image(
         let _ = fs::remove_dir_all(&old.vdb_dir);
     }
 
+    // 8. Refresh dynamic linker cache (`ldconfig`) whenever shared libraries are installed.
+    refresh_ldconfig_if_needed(root, &contents);
+
     Ok(MergeReport {
         cpv: record.cpv.clone(),
         installed_files: file_hashes.len() + staged.symlinks.len(),
@@ -262,11 +265,44 @@ pub fn unmerge_package(
         })?;
     }
 
+    refresh_ldconfig_if_needed(root, &contents);
+
     Ok(UnmergeReport {
         cpv: pkg.cpv.clone(),
         removed_files,
         preserved_libs,
     })
+}
+
+/// Refreshes `/etc/ld.so.cache` via `/sbin/ldconfig` when shared libraries or `ld.so.conf`
+/// entries are merged or removed (matching Portage's post-merge `ldconfig` behavior).
+fn refresh_ldconfig_if_needed(root: &Path, contents: &[ContentEntry]) {
+    let touches_shlib = contents.iter().any(|entry| {
+        let p = match entry {
+            ContentEntry::Obj { path, .. } | ContentEntry::Sym { path, .. } => path,
+            ContentEntry::Dir { .. } => return false,
+        };
+        let s = p.to_string_lossy();
+        s.ends_with(".so") || s.contains(".so.") || s.starts_with("/etc/ld.so.conf")
+    });
+    if !touches_shlib {
+        return;
+    }
+    let ldconfig = [Path::new("/sbin/ldconfig"), Path::new("/usr/sbin/ldconfig")]
+        .into_iter()
+        .find(|p| p.is_file());
+    let Some(bin) = ldconfig else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(bin);
+    if root != Path::new("/") {
+        cmd.arg("-r").arg(root);
+    }
+    let _ = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 fn cleanup_replaced_files(

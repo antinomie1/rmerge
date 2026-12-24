@@ -141,6 +141,8 @@ pub fn execute_plan(
         BinHostIndex::load_for_cpvs_with_mode(config, &binpkg_cpvs, !local_only)
     };
 
+    let dead_binhosts: Mutex<FxHashSet<String>> = Mutex::new(FxHashSet::default());
+
     if opts.fetchonly {
         let dummy_pb = ProgressBar::hidden();
         for action in &plan.actions {
@@ -149,7 +151,16 @@ pub fn execute_plan(
                     .versions_for(&action.cpv.key())
                     .find(|r| r.cpv == action.cpv && r.repo == action.repo)
                     .ok_or_else(|| EngineError::MissingRecord(action.cpv.to_string()))?;
-                let _ = fetch_binpkg_only(action, record, config, &binhost, opts, &dummy_pb, t);
+                let _ = fetch_binpkg_only(
+                    action,
+                    record,
+                    config,
+                    &binhost,
+                    &dead_binhosts,
+                    opts,
+                    &dummy_pb,
+                    t,
+                );
             }
         }
         return Ok(());
@@ -219,6 +230,7 @@ pub fn execute_plan(
                     config,
                     index,
                     &binhost,
+                    &dead_binhosts,
                     opts,
                     &state,
                     &condvar,
@@ -273,6 +285,7 @@ fn worker_loop(
     config: &PortageConfig,
     index: &RepoIndex,
     binhost: &BinHostIndex,
+    dead_binhosts: &Mutex<FxHashSet<String>>,
     opts: &ExecuteOptions,
     state: &Mutex<SchedulerState>,
     condvar: &Condvar,
@@ -318,6 +331,7 @@ fn worker_loop(
             config,
             index,
             binhost,
+            dead_binhosts,
             merge_vdb,
             opts,
             pb,
@@ -358,6 +372,7 @@ fn build_and_merge_single(
     config: &PortageConfig,
     index: &RepoIndex,
     binhost: &BinHostIndex,
+    dead_binhosts: &Mutex<FxHashSet<String>>,
     merge_vdb: &Mutex<Vdb>,
     opts: &ExecuteOptions,
     pb: &ProgressBar,
@@ -375,7 +390,16 @@ fn build_and_merge_single(
     // Fast path: download, verify, unpack, and atomically merge prebuilt GPKG/XPAK binpkg.
     if action.is_binpkg
         && let Some(report) = try_install_binpkg(
-            action, record, repo_root, config, binhost, merge_vdb, opts, pb, t,
+            action,
+            record,
+            repo_root,
+            config,
+            binhost,
+            dead_binhosts,
+            merge_vdb,
+            opts,
+            pb,
+            t,
         )?
     {
         return Ok(report);
@@ -500,11 +524,32 @@ fn build_and_merge_single(
     Ok((report.protected_configs, report.preserved_libs))
 }
 
+fn log_pb(pb: &ProgressBar, quiet: bool, msg: &str) {
+    if quiet {
+        return;
+    }
+    if pb.is_hidden() {
+        eprintln!("{msg}");
+    } else {
+        pb.println(msg);
+    }
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split('/').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fetch_binpkg_only(
     action: &PlannedAction,
     record: &rmerge_repo::EbuildRecord,
     config: &PortageConfig,
     binhost: &BinHostIndex,
+    dead_binhosts: &Mutex<FxHashSet<String>>,
     opts: &ExecuteOptions,
     pb: &ProgressBar,
     t: Text,
@@ -520,6 +565,7 @@ fn fetch_binpkg_only(
     );
     let force_sig = config.has_feature("getbinpkg-force-signature");
     let global_req_sig = config.has_feature("binpkg-request-signature") || force_sig;
+    let gentoo_mirrors = config.gentoo_mirrors();
 
     for entry in candidates {
         let rel_path = entry.default_rel_path();
@@ -542,14 +588,14 @@ fn fetch_binpkg_only(
             }
         }
 
-        // Download from binrepo's mirror-prioritized `sync_uris` if not cached locally.
+        // Download from binrepo's mirror-prioritized URIs (with automatic Gentoo mirror fallback).
         if local_pkg.is_none() {
             if local_only {
                 continue;
             }
             let mut base_uris: Vec<String> = Vec::new();
             if let Some(b) = binrepo {
-                base_uris.extend(b.sync_uris.iter().cloned());
+                base_uris.extend(b.candidate_uris_with_mirrors(&gentoo_mirrors));
             }
             if let Some(u) = &entry.uri
                 && !base_uris.contains(u)
@@ -568,21 +614,34 @@ fn fetch_binpkg_only(
                 if !(base.starts_with("https://") || base.starts_with("http://")) {
                     continue;
                 }
+                let host = extract_url_host(base);
+                if let Some(h) = &host
+                    && dead_binhosts.lock().is_ok_and(|g| g.contains(h))
+                {
+                    continue;
+                }
                 let url = format!(
                     "{}/{}",
                     base.trim_end_matches('/'),
                     rel_path.trim_start_matches('/')
                 );
                 pb.set_message(format!("{} {}", t.fetching(), action.cpv));
-                match fetch_url_to_file(&url, &target_path, &opts.download) {
+                let res = pb.suspend(|| fetch_url_to_file(&url, &target_path, &opts.download));
+                match res {
                     Ok(_) => {
                         local_pkg = Some(target_path.clone());
                         break;
                     }
                     Err(e) => {
-                        if !opts.quiet {
-                            eprintln!("  ! binpkg {url}: {e}");
+                        let msg = e.to_string();
+                        if !msg.contains("http status: 404")
+                            && !msg.contains("http status: 410")
+                            && let Some(h) = host
+                            && let Ok(mut g) = dead_binhosts.lock()
+                        {
+                            g.insert(h);
                         }
+                        log_pb(pb, opts.quiet, &format!("  ! binpkg {url}: {msg}"));
                     }
                 }
             }
@@ -608,9 +667,11 @@ fn fetch_binpkg_only(
                     .as_deref()
                     .is_some_and(|e| !digests.md5.eq_ignore_ascii_case(e));
             if bad {
-                if !opts.quiet {
-                    eprintln!("  ! binpkg checksum mismatch: {}", pkg_path.display());
-                }
+                log_pb(
+                    pb,
+                    opts.quiet,
+                    &format!("  ! binpkg checksum mismatch: {}", pkg_path.display()),
+                );
                 let _ = fs::remove_file(&pkg_path);
                 continue;
             }
@@ -624,28 +685,34 @@ fn fetch_binpkg_only(
             match verify_gpkg_signature(&pkg_path, &config.binpkg_gpg_dir()) {
                 SignatureStatus::Verified => {}
                 SignatureStatus::Invalid(msg) => {
-                    if !opts.quiet {
-                        eprintln!("  ! binpkg GPG signature INVALID for {}: {msg}", record.cpv);
-                    }
+                    log_pb(
+                        pb,
+                        opts.quiet,
+                        &format!("  ! binpkg GPG signature INVALID for {}: {msg}", record.cpv),
+                    );
                     let _ = fs::remove_file(&pkg_path);
                     continue;
                 }
                 SignatureStatus::Unsigned => {
                     if force_sig {
-                        if !opts.quiet {
-                            eprintln!(
+                        log_pb(
+                            pb,
+                            opts.quiet,
+                            &format!(
                                 "  ! binpkg {} is unsigned (getbinpkg-force-signature)",
                                 record.cpv
-                            );
-                        }
+                            ),
+                        );
                         continue;
                     }
                 }
                 SignatureStatus::KeyringUnavailable(msg) => {
                     if force_sig {
-                        if !opts.quiet {
-                            eprintln!("  ! binpkg GPG keyring unavailable: {msg}");
-                        }
+                        log_pb(
+                            pb,
+                            opts.quiet,
+                            &format!("  ! binpkg GPG keyring unavailable: {msg}"),
+                        );
                         continue;
                     }
                 }
@@ -664,12 +731,15 @@ fn try_install_binpkg(
     repo_root: &std::path::Path,
     config: &PortageConfig,
     binhost: &BinHostIndex,
+    dead_binhosts: &Mutex<FxHashSet<String>>,
     merge_vdb: &Mutex<Vdb>,
     opts: &ExecuteOptions,
     pb: &ProgressBar,
     t: Text,
 ) -> Result<Option<MergeNotices>, EngineError> {
-    let Some(local_pkg) = fetch_binpkg_only(action, record, config, binhost, opts, pb, t) else {
+    let Some(local_pkg) =
+        fetch_binpkg_only(action, record, config, binhost, dead_binhosts, opts, pb, t)
+    else {
         return Ok(None);
     };
 

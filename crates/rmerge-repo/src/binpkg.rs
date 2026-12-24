@@ -202,12 +202,13 @@ impl BinHostIndex {
             }
         }
 
+        let gentoo_mirrors = config.gentoo_mirrors();
         for repo in config.binrepos.values() {
             let mut candidates = Vec::new();
             if let Some(loc) = &repo.location {
                 candidates.push(loc.join("Packages"));
             }
-            for uri in &repo.sync_uris {
+            for uri in repo.candidate_uris_with_mirrors(&gentoo_mirrors) {
                 if let Some(stripped) = uri
                     .strip_prefix("https://")
                     .or_else(|| uri.strip_prefix("http://"))

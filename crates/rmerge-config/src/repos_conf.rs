@@ -93,6 +93,44 @@ impl BinRepoConfig {
             .first()
             .is_some_and(|u| !is_official_gentoo_host(u))
     }
+
+    /// Returns ordered candidate base URIs for this binrepo: configured `sync_uris` first
+    /// (already mirror-prioritized), plus automatic Gentoo mirror fallbacks (derived from
+    /// `GENTOO_MIRRORS`) when this binrepo serves a standard `/releases/.../binpackages/...` tree.
+    pub fn candidate_uris_with_mirrors(&self, gentoo_mirrors: &[String]) -> Vec<String> {
+        let mut out = self.sync_uris.clone();
+        let releases_suffix = self.sync_uris.iter().find_map(|u| {
+            let idx = u.find("/releases/")?;
+            let suffix = &u[idx..];
+            suffix.contains("/binpackages/").then_some(suffix)
+        });
+        if let Some(suffix) = releases_suffix {
+            let mut fallbacks = Vec::new();
+            for m in gentoo_mirrors {
+                let base = m.trim_end_matches('/');
+                // Skip overlay-only mirrors (e.g. gentoo-zh) that don't mirror Gentoo `/releases/`.
+                if base.contains("gentoo-zh") || base.contains("gentoozh") {
+                    continue;
+                }
+                let candidate = format!("{base}{suffix}");
+                if !out
+                    .iter()
+                    .any(|u| u.trim_end_matches('/') == candidate.trim_end_matches('/'))
+                {
+                    fallbacks.push(candidate);
+                }
+            }
+            for fb in prioritize_mirrors(&fallbacks) {
+                if !out
+                    .iter()
+                    .any(|u| u.trim_end_matches('/') == fb.trim_end_matches('/'))
+                {
+                    out.push(fb);
+                }
+            }
+        }
+        out
+    }
 }
 
 impl ReposConfig {

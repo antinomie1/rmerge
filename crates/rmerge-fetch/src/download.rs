@@ -278,8 +278,8 @@ pub fn sync_binhost_indexes(
     repos
         .par_iter()
         .map(|repo| {
-            let http_uris: Vec<&String> = repo
-                .sync_uris
+            let candidate_uris = repo.candidate_uris_with_mirrors(&config.gentoo_mirrors());
+            let http_uris: Vec<&String> = candidate_uris
                 .iter()
                 .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
                 .collect();
