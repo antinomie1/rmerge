@@ -9,6 +9,10 @@ description = "Parallel distfile downloader, Manifest verifier, and repository s
 workspace = true
 
 [dependencies]
+blake2.workspace = true
+hex.workspace = true
+indicatif.workspace = true
+owo-colors.workspace = true
 rayon.workspace = true
 rmerge-config.workspace = true
 rmerge-pms.workspace = true

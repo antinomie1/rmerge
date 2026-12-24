@@ -183,3 +183,52 @@ src_install() {
 
     dirs.cleanup().unwrap();
 }
+
+#[test]
+fn merge_image_enforces_install_mask_and_omits_from_contents() {
+    let root_dir = tempdir().unwrap();
+    let root = root_dir.path();
+    let img_dir = tempdir().unwrap();
+
+    write_file(
+        &root.join("etc/portage/make.conf"),
+        "ACCEPT_KEYWORDS=\"amd64\"\nINSTALL_MASK=\"/usr/share/man /usr/share/doc\"\n",
+    );
+    write_file(&img_dir.path().join("usr/bin/tool"), "#!/bin/sh\necho ok\n");
+    write_file(&img_dir.path().join("usr/share/man/man1/tool.1"), "manpage");
+    write_file(&img_dir.path().join("usr/share/doc/tool/README"), "readme");
+
+    let config = PortageConfig::load(PortagePaths::new(root, root)).unwrap();
+    let vdb = Vdb::default();
+    let record = EbuildRecord {
+        repo: "gentoo".into(),
+        cpv: "app-misc/tool-1.0".parse::<Cpv>().unwrap(),
+        meta: Md5Cache {
+            eapi: Eapi::Eapi8,
+            slot: Slot::default(),
+            ..Md5Cache::default()
+        },
+    };
+    let eff_use = rmerge_config::EffectiveUse::default();
+
+    merge_image(
+        img_dir.path(),
+        &record,
+        None,
+        &eff_use,
+        &[],
+        None,
+        &config,
+        &vdb,
+    )
+    .unwrap();
+
+    assert!(root.join("usr/bin/tool").is_file());
+    assert!(!root.join("usr/share/man").exists());
+    assert!(!root.join("usr/share/doc").exists());
+
+    let contents = fs::read_to_string(root.join("var/db/pkg/app-misc/tool-1.0/CONTENTS")).unwrap();
+    assert!(contents.contains("/usr/bin/tool"));
+    assert!(!contents.contains("/usr/share/man"));
+    assert!(!contents.contains("/usr/share/doc"));
+}

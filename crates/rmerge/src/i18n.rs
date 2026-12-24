@@ -153,6 +153,27 @@ impl Text {
         )
     }
 
+    pub const fn use_changes_header(self) -> &'static str {
+        self.pick(
+            "The following USE changes are necessary to proceed (add to /etc/portage/package.use):",
+            "继续操作需要以下 USE 变更（请添加到 /etc/portage/package.use）：",
+        )
+    }
+
+    pub const fn req_use_header(self) -> &'static str {
+        self.pick(
+            "The following REQUIRED_USE constraints are unsatisfied:",
+            "以下软件包的 REQUIRED_USE 约束未满足：",
+        )
+    }
+
+    pub const fn missing_deps_header(self) -> &'static str {
+        self.pick(
+            "The following required dependencies were not found in configured repositories:",
+            "以下必需依赖在已配置的仓库中未找到：",
+        )
+    }
+
     pub const fn error_label(self) -> &'static str {
         self.pick("error", "错误")
     }

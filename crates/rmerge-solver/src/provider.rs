@@ -131,7 +131,16 @@ impl<'a> GentooProvider<'a> {
                 Ok(map)
             }
             Err(PubGrubError::NoSolution(tree)) => {
-                Err(SolverError::Conflict(DefaultStringReporter::report(&tree)))
+                let raw = DefaultStringReporter::report(&tree);
+                let report = crate::diagnose::diagnose_conflict(
+                    self.targets,
+                    self.config,
+                    self.index,
+                    self.vdb,
+                    self.opts,
+                    raw,
+                );
+                Err(SolverError::Conflict(Box::new(report)))
             }
             Err(PubGrubError::ErrorRetrievingDependencies {
                 package, source, ..

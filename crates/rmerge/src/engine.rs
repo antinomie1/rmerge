@@ -7,17 +7,23 @@ use std::time::Duration;
 use indicatif::{ProgressBar, ProgressStyle};
 use rmerge_config::PortageConfig;
 use rmerge_ebuild::EbuildRunner;
-use rmerge_fetch::{DistfileTask, DownloadOptions, build_distfile_tasks, fetch_distfiles};
+use rmerge_fetch::{
+    DistfileTask, DownloadOptions, build_distfile_tasks, fetch_distfiles, fetch_url_to_file,
+};
 use rmerge_merge::merge_image;
 use rmerge_pms::dep::{flatten_active_items, parse_src_uri};
 use rmerge_pms::{Atom, Cpv, Manifest};
+use rmerge_repo::binpkg::{BinHostIndex, read_binpkg_metadata, unpack_binpkg_image};
+use rmerge_repo::crypto::compute_file_digests;
 use rmerge_repo::{GpkgBuilder, RepoIndex, Vdb, WorldFile};
 use rmerge_solver::{MergePlan, PlannedAction};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
 use crate::i18n::Text;
 use crate::ui;
+
+type MergeNotices = (Vec<PathBuf>, Vec<PathBuf>);
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -41,6 +47,7 @@ pub struct ExecuteOptions {
     pub jobs: usize,
     pub load_average: Option<f64>,
     pub download: DownloadOptions,
+    pub fetchonly: bool,
     pub oneshot: bool,
     pub buildpkg: bool,
     pub run_tests: bool,
@@ -54,11 +61,45 @@ impl Default for ExecuteOptions {
             jobs: 1,
             load_average: None,
             download: DownloadOptions::default(),
+            fetchonly: false,
             oneshot: false,
             buildpkg: false,
             run_tests: false,
             quiet: false,
             keep_work: false,
+        }
+    }
+}
+
+/// Ensures remote binhost `Packages` indexes are cached locally under
+/// `${ROOT}/var/cache/edb/binhost/<uri>/Packages` when missing.
+pub fn ensure_binhost_indexes(config: &PortageConfig, download: &DownloadOptions, quiet: bool) {
+    let edb_binhost = config.paths.root.join("var/cache/edb/binhost");
+    for repo in config.binrepos.values() {
+        if repo
+            .location
+            .as_ref()
+            .is_some_and(|l| l.join("Packages").is_file())
+        {
+            continue;
+        }
+        let Some(stripped) = repo
+            .sync_uri
+            .strip_prefix("https://")
+            .or_else(|| repo.sync_uri.strip_prefix("http://"))
+        else {
+            continue;
+        };
+        let rel = stripped.trim_end_matches('/');
+        let dest = edb_binhost.join(rel).join("Packages");
+        if dest.is_file() {
+            continue;
+        }
+        let url = format!("{}/Packages", repo.sync_uri.trim_end_matches('/'));
+        if let Err(e) = fetch_url_to_file(&url, &dest, download)
+            && !quiet
+        {
+            eprintln!("  ! binhost index {url}: {e}");
         }
     }
 }
@@ -104,11 +145,38 @@ pub fn execute_plan(
         bar
     };
 
-    // Stage 1: Collect & prefetch all distfiles across the plan concurrently.
+    // Stage 1: Collect & prefetch distfiles only for actions building from source.
     let (all_tasks, per_action_distfiles) = collect_plan_distfiles(plan, index)?;
     if !all_tasks.is_empty() {
         pb.set_message(format!("{} ({})", t.fetching(), all_tasks.len()));
         fetch_distfiles(&all_tasks, config, &opts.download)?;
+    }
+
+    // Load matching binhost metadata for any actions marked `is_binpkg`.
+    let binpkg_cpvs: FxHashSet<String> = plan
+        .actions
+        .iter()
+        .filter(|a| a.is_binpkg)
+        .map(|a| a.cpv.to_string())
+        .collect();
+    let binhost = if binpkg_cpvs.is_empty() {
+        BinHostIndex::default()
+    } else {
+        BinHostIndex::load_for_cpvs(config, &binpkg_cpvs)
+    };
+
+    if opts.fetchonly {
+        for action in &plan.actions {
+            if action.is_binpkg {
+                let record = index
+                    .versions_for(&action.cpv.key())
+                    .find(|r| r.cpv == action.cpv && r.repo == action.repo)
+                    .ok_or_else(|| EngineError::MissingRecord(action.cpv.to_string()))?;
+                let _ = fetch_binpkg_only(action, record, config, &binhost, opts, &pb, t);
+            }
+        }
+        pb.finish_with_message(t.done().to_owned());
+        return Ok(());
     }
 
     // Stage 2: Build DAG readiness graph from `PlannedAction::build_deps`.
@@ -162,6 +230,7 @@ pub fn execute_plan(
                     &per_action_distfiles,
                     config,
                     index,
+                    &binhost,
                     opts,
                     &state,
                     &condvar,
@@ -215,6 +284,7 @@ fn worker_loop(
     per_action_distfiles: &[Vec<String>],
     config: &PortageConfig,
     index: &RepoIndex,
+    binhost: &BinHostIndex,
     opts: &ExecuteOptions,
     state: &Mutex<SchedulerState>,
     condvar: &Condvar,
@@ -259,6 +329,7 @@ fn worker_loop(
             &per_action_distfiles[job_idx],
             config,
             index,
+            binhost,
             merge_vdb,
             opts,
             pb,
@@ -298,11 +369,12 @@ fn build_and_merge_single(
     distfile_names: &[String],
     config: &PortageConfig,
     index: &RepoIndex,
+    binhost: &BinHostIndex,
     merge_vdb: &Mutex<Vdb>,
     opts: &ExecuteOptions,
     pb: &ProgressBar,
     t: Text,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), EngineError> {
+) -> Result<MergeNotices, EngineError> {
     let record = index
         .versions_for(&action.cpv.key())
         .find(|r| r.cpv == action.cpv && r.repo == action.repo)
@@ -311,6 +383,30 @@ fn build_and_merge_single(
     let repo_root = index
         .repo_root(&action.repo)
         .ok_or_else(|| EngineError::MissingRepoRoot(action.repo.to_string()))?;
+
+    // Fast path: download, verify, unpack, and atomically merge prebuilt GPKG/XPAK binpkg.
+    if action.is_binpkg
+        && let Some(report) = try_install_binpkg(
+            action, record, repo_root, config, binhost, merge_vdb, opts, pb, t,
+        )?
+    {
+        return Ok(report);
+    }
+
+    // Source fallback: if this action originally targeted a binpkg, ensure its distfiles are fetched.
+    if action.is_binpkg && !distfile_names.is_empty() {
+        let manifest = fs::read_to_string(record.manifest_path(repo_root))
+            .ok()
+            .and_then(|s| Manifest::parse(&s).ok());
+        if let Ok(src_ast) = parse_src_uri(&record.meta.src_uri) {
+            let mut active = Vec::new();
+            flatten_active_items(&src_ast, |f| action.use_state.is_enabled(f), &mut active);
+            let tasks = build_distfile_tasks(&active, manifest.as_ref());
+            if !tasks.is_empty() {
+                fetch_distfiles(&tasks, config, &opts.download)?;
+            }
+        }
+    }
 
     // Build phase runs completely in parallel across workers using an immutable VDB snapshot.
     pb.set_message(format!("{} {}", t.building(), action.cpv));
@@ -374,6 +470,135 @@ fn build_and_merge_single(
     Ok((report.protected_configs, report.preserved_libs))
 }
 
+fn fetch_binpkg_only(
+    action: &PlannedAction,
+    record: &rmerge_repo::EbuildRecord,
+    config: &PortageConfig,
+    binhost: &BinHostIndex,
+    opts: &ExecuteOptions,
+    pb: &ProgressBar,
+    t: Text,
+) -> Option<PathBuf> {
+    let candidates =
+        binhost.find_all_matching(&action.cpv, &action.use_state.enabled, &action.iuse);
+    for entry in candidates {
+        let rel_path = entry.path.clone().unwrap_or_else(|| {
+            format!(
+                "{}/{}/{}.gpkg.tar",
+                record.cpv.category,
+                record.cpv.package,
+                record.cpv.pf()
+            )
+        });
+        let local_pkg = config.pkgdir.join(&rel_path);
+
+        if !local_pkg.is_file() {
+            let Some(binrepo) = config.binrepos.get(entry.binrepo.as_str()) else {
+                continue;
+            };
+            let url = format!(
+                "{}/{}",
+                binrepo.sync_uri.trim_end_matches('/'),
+                rel_path.trim_start_matches('/')
+            );
+            pb.set_message(format!("{} {}", t.fetching(), action.cpv));
+            if let Err(e) = fetch_url_to_file(&url, &local_pkg, &opts.download) {
+                if !opts.quiet {
+                    eprintln!("  ! binpkg {url}: {e}");
+                }
+                continue;
+            }
+        }
+
+        if let Ok(digests) = compute_file_digests(&local_pkg) {
+            let bad = (entry.size > 0 && digests.size != entry.size)
+                || entry
+                    .blake2b
+                    .as_deref()
+                    .is_some_and(|e| !digests.blake2b.eq_ignore_ascii_case(e))
+                || entry
+                    .sha512
+                    .as_deref()
+                    .is_some_and(|e| !digests.sha512.eq_ignore_ascii_case(e))
+                || entry
+                    .md5
+                    .as_deref()
+                    .is_some_and(|e| !digests.md5.eq_ignore_ascii_case(e));
+            if bad {
+                let _ = fs::remove_file(&local_pkg);
+                continue;
+            }
+        }
+
+        return Some(local_pkg);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_install_binpkg(
+    action: &PlannedAction,
+    record: &rmerge_repo::EbuildRecord,
+    repo_root: &std::path::Path,
+    config: &PortageConfig,
+    binhost: &BinHostIndex,
+    merge_vdb: &Mutex<Vdb>,
+    opts: &ExecuteOptions,
+    pb: &ProgressBar,
+    t: Text,
+) -> Result<Option<MergeNotices>, EngineError> {
+    let Some(local_pkg) = fetch_binpkg_only(action, record, config, binhost, opts, pb, t) else {
+        return Ok(None);
+    };
+
+    let unpack_base = config
+        .tmpdir
+        .join("portage")
+        .join(record.cpv.category.as_str())
+        .join(format!("{}-binpkg", record.cpv.pf()));
+    let _ = fs::remove_dir_all(&unpack_base);
+    if unpack_binpkg_image(&local_pkg, &unpack_base).is_err() {
+        let _ = fs::remove_dir_all(&unpack_base);
+        return Ok(None);
+    }
+
+    // GPKG unpacks into `<dir>/image/...`, while XPAK unpacks directly at `<dir>/...`.
+    let image_root = if unpack_base.join("image").is_dir() {
+        unpack_base.join("image")
+    } else {
+        unpack_base.clone()
+    };
+    let env_bz2 = read_binpkg_metadata(&local_pkg)
+        .ok()
+        .and_then(|h| h.metadata.get("environment.bz2").cloned())
+        .unwrap_or_default();
+
+    pb.set_message(format!("{} {}", t.merging(), action.cpv));
+    let ebuild_path = record.ebuild_path(repo_root);
+    let report = {
+        let mut vdb_guard = merge_vdb.lock().expect("vdb mutex poisoned");
+        let replacing = action
+            .replacing
+            .as_ref()
+            .and_then(|old_cpv| vdb_guard.get_cpv(old_cpv));
+        let rep = merge_image(
+            &image_root,
+            record,
+            Some(&ebuild_path),
+            &action.use_state,
+            &env_bz2,
+            replacing,
+            config,
+            &vdb_guard,
+        )?;
+        *vdb_guard = Vdb::load(&config.paths.vdb_dir())?;
+        rep
+    };
+
+    let _ = fs::remove_dir_all(&unpack_base);
+    Ok(Some((report.protected_configs, report.preserved_libs)))
+}
+
 fn collect_plan_distfiles(
     plan: &MergePlan,
     index: &RepoIndex,
@@ -406,7 +631,7 @@ fn collect_plan_distfiles(
             let tasks = build_distfile_tasks(&active_uris, manifest.as_ref());
             for task in tasks {
                 names.push(task.filename.clone());
-                if !all_tasks.iter().any(|t| t.filename == task.filename) {
+                if !action.is_binpkg && !all_tasks.iter().any(|t| t.filename == task.filename) {
                     all_tasks.push(task);
                 }
             }

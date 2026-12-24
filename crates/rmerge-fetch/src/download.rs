@@ -1,11 +1,14 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use blake2::{Blake2b512, Digest};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use owo_colors::{OwoColorize, Stream, Style};
 use rayon::prelude::*;
 use rmerge_config::PortageConfig;
 use rmerge_repo::{FileLock, verify_manifest_entry};
@@ -24,6 +27,8 @@ pub struct DownloadOptions {
     pub segment_threshold_bytes: u64,
     /// Connection and per-request timeout in seconds.
     pub timeout_secs: u64,
+    /// Display live URLs and byte progress bars on stderr.
+    pub show_progress: bool,
 }
 
 impl Default for DownloadOptions {
@@ -33,6 +38,7 @@ impl Default for DownloadOptions {
             threads_per_file: 4,
             segment_threshold_bytes: 2 * 1024 * 1024, // 2 MiB
             timeout_secs: 45,
+            show_progress: true,
         }
     }
 }
@@ -42,12 +48,80 @@ pub(crate) fn build_http_agent(timeout_secs: u64) -> Agent {
         .timeout_connect(Some(Duration::from_secs(15.min(timeout_secs))))
         .timeout_recv_response(Some(Duration::from_secs(timeout_secs)))
         .timeout_recv_body(Some(Duration::from_secs(timeout_secs.max(60))))
+        .user_agent("Wget/1.25.0")
         .build()
         .into()
 }
 
-/// Downloads and verifies a batch of distfiles in parallel into `${DISTDIR}` with mirror fallback
-/// and multi-threaded HTTP Range segmentation for large files.
+/// Computes the Gentoo GLEP 75 `filename-hash BLAKE2B 8` two-hex-digit subdirectory prefix.
+pub fn glep75_prefix(filename: &str) -> String {
+    let digest = Blake2b512::digest(filename.as_bytes());
+    hex::encode(&digest[..1])
+}
+
+/// Expands `GENTOO_MIRRORS` (GLEP 75 hashed + flat layout) and `SRC_URI` (including
+/// `mirror://<group>/<path>` via `profiles/thirdpartymirrors`) into ordered candidate URLs.
+pub fn expand_distfile_urls(task: &DistfileTask, config: &PortageConfig) -> Vec<String> {
+    let mut urls = Vec::new();
+    let hash_dir = glep75_prefix(&task.filename);
+
+    // 1. User `GENTOO_MIRRORS` from `/etc/portage/make.conf`: try GLEP 75 hashed layout first,
+    //    then flat layout (for overlays such as gentoo-zh).
+    for mirror in config.gentoo_mirrors() {
+        let base = mirror.trim_end_matches('/');
+        if base.ends_with("/distfiles") {
+            push_unique(&mut urls, format!("{base}/{hash_dir}/{}", task.filename));
+            push_unique(&mut urls, format!("{base}/{}", task.filename));
+        } else {
+            push_unique(
+                &mut urls,
+                format!("{base}/distfiles/{hash_dir}/{}", task.filename),
+            );
+            push_unique(&mut urls, format!("{base}/distfiles/{}", task.filename));
+        }
+    }
+
+    // 2. Upstream `SRC_URI` URLs (expanding `mirror://<group>/<path>` via `thirdpartymirrors`).
+    for raw_url in &task.urls {
+        if let Some(rest) = raw_url.strip_prefix("mirror://") {
+            if let Some((group, rel_path)) = rest.split_once('/')
+                && let Some(bases) = config.thirdparty_mirrors.get(group)
+            {
+                for b in bases {
+                    let base = b.trim_end_matches('/');
+                    if group == "gentoo" {
+                        push_unique(&mut urls, format!("{base}/{hash_dir}/{rel_path}"));
+                    }
+                    push_unique(&mut urls, format!("{base}/{rel_path}"));
+                }
+            }
+        } else if raw_url.starts_with("https://") || raw_url.starts_with("http://") {
+            push_unique(&mut urls, raw_url.clone());
+        }
+    }
+
+    urls
+}
+
+fn emit_status(multi: &MultiProgress, show: bool, msg: &str) {
+    if !show {
+        return;
+    }
+    if multi.is_hidden() {
+        eprintln!("{msg}");
+    } else {
+        let _ = multi.println(msg);
+    }
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+/// Downloads and verifies a batch of distfiles in parallel into `${DISTDIR}` with mirror fallback,
+/// GLEP 75 layout support, live URL output, and multi-threaded HTTP Range progress bars.
 pub fn fetch_distfiles(
     tasks: &[DistfileTask],
     config: &PortageConfig,
@@ -61,7 +135,11 @@ pub fn fetch_distfiles(
         source,
     })?;
 
-    let mirrors = config.gentoo_mirrors();
+    let multi = MultiProgress::new();
+    if !opts.show_progress {
+        multi.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.concurrent_files.max(1))
         .build()
@@ -73,12 +151,13 @@ pub fn fetch_distfiles(
     pool.install(|| {
         tasks
             .par_iter()
-            .map(|task| fetch_one(task, &config.distdir, &mirrors, opts))
+            .map(|task| fetch_one(task, config, opts, &multi))
             .collect()
     })
 }
 
-/// Downloads a single URL directly to `dest` using segmented Range threads when supported.
+/// Downloads a single URL directly to `dest` (used for binhost `.gpkg.tar` packages and tests),
+/// printing live URL and byte progress when `opts.show_progress` is enabled.
 pub fn fetch_url_to_file(
     url: &str,
     dest: &Path,
@@ -90,14 +169,23 @@ pub fn fetch_url_to_file(
             source,
         })?;
     }
+    let multi = MultiProgress::new();
+    if !opts.show_progress {
+        multi.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+    let label = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
     let part = dest.with_extension("rmerge_part");
     let agent = build_http_agent(opts.timeout_secs);
-    let downloaded = download_best_strategy(&agent, url, &part, opts).map_err(|reason| {
-        FetchError::DownloadFailed {
-            filename: dest.display().to_string(),
-            reason,
-        }
-    })?;
+    let downloaded =
+        download_best_strategy(&agent, url, &part, label, opts, &multi).map_err(|reason| {
+            FetchError::DownloadFailed {
+                filename: dest.display().to_string(),
+                reason,
+            }
+        })?;
     fs::rename(&part, dest).map_err(|source| FetchError::Io {
         path: dest.to_path_buf(),
         source,
@@ -107,10 +195,11 @@ pub fn fetch_url_to_file(
 
 fn fetch_one(
     task: &DistfileTask,
-    distdir: &Path,
-    mirrors: &[&str],
+    config: &PortageConfig,
     opts: &DownloadOptions,
+    multi: &MultiProgress,
 ) -> Result<PathBuf, FetchError> {
+    let distdir = &config.distdir;
     let dest = distdir.join(&task.filename);
     let lock_path = distdir
         .join(".locks")
@@ -128,23 +217,13 @@ fn fetch_one(
         }
     }
 
-    let mut candidates = Vec::with_capacity(mirrors.len() + task.urls.len());
-    for mirror in mirrors {
-        let base = mirror.trim_end_matches('/');
-        candidates.push(format!("{base}/distfiles/{}", task.filename));
-    }
-    for url in &task.urls {
-        if !url.starts_with("mirror://") {
-            candidates.push(url.clone());
-        }
-    }
-
+    let candidates = expand_distfile_urls(task, config);
     let part_path = distdir.join(format!("{}.__rmerge_part__", task.filename));
     let agent = build_http_agent(opts.timeout_secs);
     let mut last_err = String::from("no candidate URLs");
 
     for url in &candidates {
-        match download_best_strategy(&agent, url, &part_path, opts) {
+        match download_best_strategy(&agent, url, &part_path, &task.filename, opts, multi) {
             Ok(_) => {
                 if let Some(entry) = &task.manifest {
                     match verify_manifest_entry(&part_path, entry) {
@@ -158,6 +237,16 @@ fn fetch_one(
                         Err(e) => {
                             let _ = fs::remove_file(&part_path);
                             last_err = e.to_string();
+                            emit_status(
+                                multi,
+                                opts.show_progress,
+                                &format!(
+                                    "  {} checksum mismatch on {url}, trying next mirror...",
+                                    "!".if_supports_color(Stream::Stderr, |s| {
+                                        s.style(Style::new().yellow().bold())
+                                    })
+                                ),
+                            );
                         }
                     }
                 } else {
@@ -169,6 +258,16 @@ fn fetch_one(
                 }
             }
             Err(e) => {
+                emit_status(
+                    multi,
+                    opts.show_progress,
+                    &format!(
+                        "  {} {url}: {e}",
+                        "!".if_supports_color(Stream::Stderr, |s| {
+                            s.style(Style::new().yellow())
+                        })
+                    ),
+                );
                 last_err = e;
             }
         }
@@ -186,16 +285,28 @@ fn download_best_strategy(
     agent: &Agent,
     url: &str,
     part_path: &Path,
+    label: &str,
     opts: &DownloadOptions,
+    multi: &MultiProgress,
 ) -> Result<u64, String> {
     if opts.threads_per_file > 1
         && let Some(total_len) = probe_range_support(agent, url)
         && total_len >= opts.segment_threshold_bytes
-        && download_segmented(url, part_path, total_len, opts).is_ok()
     {
-        return Ok(total_len);
+        emit_status(
+            multi,
+            opts.show_progress,
+            &format!(
+                "  {} [{}T] {url}",
+                "->".if_supports_color(Stream::Stderr, |s| s.style(Style::new().cyan().bold())),
+                opts.threads_per_file
+            ),
+        );
+        if download_segmented(url, part_path, total_len, label, opts, multi).is_ok() {
+            return Ok(total_len);
+        }
     }
-    download_single_stream(agent, url, part_path)
+    download_single_stream(agent, url, part_path, label, opts, multi)
 }
 
 fn probe_range_support(agent: &Agent, url: &str) -> Option<u64> {
@@ -216,13 +327,46 @@ fn probe_range_support(agent: &Agent, url: &str) -> Option<u64> {
     (len > 0).then_some(len)
 }
 
+fn make_byte_bar(
+    multi: &MultiProgress,
+    total: Option<u64>,
+    label: &str,
+    show: bool,
+) -> ProgressBar {
+    if !show {
+        return ProgressBar::hidden();
+    }
+    let pb = if let Some(len) = total {
+        let b = multi.add(ProgressBar::new(len));
+        b.set_style(
+            ProgressStyle::with_template(
+                "  [{bar:26.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar())
+            .progress_chars("##-"),
+        );
+        b
+    } else {
+        let b = multi.add(ProgressBar::new_spinner());
+        b.set_style(
+            ProgressStyle::with_template("  [{spinner:.cyan}] {bytes} ({bytes_per_sec}) {msg}")
+                .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+        );
+        b
+    };
+    pb.set_message(label.to_owned());
+    pb
+}
+
 /// Downloads `total_len` bytes concurrently across `opts.threads_per_file` HTTP Range workers,
 /// writing each segment directly at its exact file offset via safe `FileExt::write_all_at`.
 fn download_segmented(
     url: &str,
     part_path: &Path,
     total_len: u64,
+    label: &str,
     opts: &DownloadOptions,
+    multi: &MultiProgress,
 ) -> Result<(), String> {
     let threads = opts.threads_per_file.max(2) as u64;
     let chunk_size = total_len.div_ceil(threads);
@@ -244,12 +388,14 @@ fn download_segmented(
     let shared_file = Arc::new(file);
     let written_total = Arc::new(AtomicU64::new(0));
     let timeout_secs = opts.timeout_secs;
+    let pb = make_byte_bar(multi, Some(total_len), label, opts.show_progress);
 
     let result: Result<(), String> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranges.len());
         for (range_start, range_end) in ranges {
             let f = Arc::clone(&shared_file);
             let counter = Arc::clone(&written_total);
+            let bar = pb.clone();
             handles.push(scope.spawn(move || -> Result<(), String> {
                 let worker_agent = build_http_agent(timeout_secs);
                 let resp = worker_agent
@@ -283,6 +429,7 @@ fn download_segmented(
                         .map_err(|e| e.to_string())?;
                     offset = slice_end;
                     counter.fetch_add(n as u64, Ordering::Relaxed);
+                    bar.inc(n as u64);
                 }
 
                 if offset != expected_end {
@@ -305,17 +452,27 @@ fn download_segmented(
     });
 
     if let Err(e) = result {
+        pb.finish_and_clear();
         let _ = fs::remove_file(part_path);
         return Err(e);
     }
     if written_total.load(Ordering::Relaxed) != total_len {
+        pb.finish_and_clear();
         let _ = fs::remove_file(part_path);
         return Err("segmented download byte count mismatch".to_owned());
     }
+    pb.finish();
     Ok(())
 }
 
-fn download_single_stream(agent: &Agent, url: &str, part_path: &Path) -> Result<u64, String> {
+fn download_single_stream(
+    agent: &Agent,
+    url: &str,
+    part_path: &Path,
+    label: &str,
+    opts: &DownloadOptions,
+    multi: &MultiProgress,
+) -> Result<u64, String> {
     let existing_len = fs::metadata(part_path).map_or(0, |m| m.len());
     let mut req = agent.get(url);
     if existing_len > 0 {
@@ -325,6 +482,21 @@ fn download_single_stream(agent: &Agent, url: &str, part_path: &Path) -> Result<
     let resp = req.call().map_err(|e| e.to_string())?;
     let status = resp.status();
     let append = status == 206 && existing_len > 0;
+    let content_len = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let total = content_len.map(|c| if append { existing_len + c } else { c });
+
+    emit_status(
+        multi,
+        opts.show_progress,
+        &format!(
+            "  {} {url}",
+            "->".if_supports_color(Stream::Stderr, |s| s.style(Style::new().cyan().bold()))
+        ),
+    );
 
     let mut file: File = if append {
         OpenOptions::new()
@@ -335,9 +507,31 @@ fn download_single_stream(agent: &Agent, url: &str, part_path: &Path) -> Result<
         File::create(part_path).map_err(|e| e.to_string())?
     };
 
+    let pb = make_byte_bar(multi, total, label, opts.show_progress);
+    if append {
+        pb.set_position(existing_len);
+    }
+
     let mut reader = resp.into_body().into_reader();
-    let copied = io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| {
+            pb.finish_and_clear();
+            e.to_string()
+        })?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).map_err(|e| {
+            pb.finish_and_clear();
+            e.to_string()
+        })?;
+        copied += n as u64;
+        pb.inc(n as u64);
+    }
     file.flush().map_err(|e| e.to_string())?;
+    pb.finish();
     Ok(if append {
         existing_len + copied
     } else {
@@ -348,13 +542,68 @@ fn download_single_stream(agent: &Agent, url: &str, part_path: &Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
+    use std::io::{self, BufRead, BufReader};
     use std::net::TcpListener;
     use tempfile::tempdir;
 
     #[test]
+    fn glep75_blake2b_prefix_matches_gentoo_mirrors() {
+        assert_eq!(glep75_prefix("ripgrep-15.2.0.tar.gz"), "2e");
+    }
+
+    #[test]
+    fn expand_distfile_urls_orders_glep75_flat_and_thirdparty_mirrors() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let repo = root.join("var/db/repos/gentoo");
+        let profile = repo.join("profiles/test");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("make.defaults"), "ARCH=\"amd64\"\n").unwrap();
+        fs::write(
+            repo.join("profiles/thirdpartymirrors"),
+            "gnu https://ftpmirror.gnu.org/gnu https://ftp.gnu.org/gnu\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("etc/portage/repos.conf")).unwrap();
+        fs::write(
+            root.join("etc/portage/repos.conf/gentoo.conf"),
+            format!(
+                "[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = {}\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&profile, root.join("etc/portage/make.profile")).unwrap();
+        fs::write(
+            root.join("etc/portage/make.conf"),
+            "GENTOO_MIRRORS=\"https://distfiles.gentoo.org/\"\n",
+        )
+        .unwrap();
+
+        let cfg = PortageConfig::load(rmerge_config::PortagePaths::new(root, root)).unwrap();
+        let task = DistfileTask {
+            filename: "hello-2.12.3.tar.gz".to_owned(),
+            urls: vec![
+                "mirror://gnu/hello/hello-2.12.3.tar.gz".to_owned(),
+                "https://upstream.example/hello-2.12.3.tar.gz".to_owned(),
+            ],
+            manifest: None,
+        };
+        let urls = expand_distfile_urls(&task, &cfg);
+        assert_eq!(
+            urls,
+            vec![
+                "https://distfiles.gentoo.org/distfiles/32/hello-2.12.3.tar.gz",
+                "https://distfiles.gentoo.org/distfiles/hello-2.12.3.tar.gz",
+                "https://ftpmirror.gnu.org/gnu/hello/hello-2.12.3.tar.gz",
+                "https://ftp.gnu.org/gnu/hello/hello-2.12.3.tar.gz",
+                "https://upstream.example/hello-2.12.3.tar.gz",
+            ]
+        );
+    }
+
+    #[test]
     fn multi_threaded_segmented_range_download_integrity() {
-        // Spin up a real local HTTP/1.1 Range-capable server on 127.0.0.1:0
         let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
         let payload_arc = Arc::new(payload.clone());
 
@@ -434,8 +683,9 @@ mod tests {
         let opts = DownloadOptions {
             concurrent_files: 2,
             threads_per_file: 4,
-            segment_threshold_bytes: 16 * 1024, // force 4-thread segmented download
+            segment_threshold_bytes: 16 * 1024,
             timeout_secs: 15,
+            show_progress: false,
         };
         let n = fetch_url_to_file(&format!("http://{addr}/big.bin"), &dest, &opts).unwrap();
         stop.store(true, Ordering::Relaxed);

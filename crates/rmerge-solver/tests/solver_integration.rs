@@ -291,3 +291,49 @@ fn skips_newuse_rebuild_when_installed_rdep_conflicts() {
         "gui-libs/gtk-4.0"
     );
 }
+
+#[test]
+fn conflict_report_diagnoses_missing_use_and_required_use() {
+    let (_dir, cfg) = empty_config();
+    let records = vec![
+        make_record(
+            "kde-plasma/plasma-desktop-6.7.6",
+            "6",
+            "dev-qt/qtbase[X] media-libs/libcanberra",
+            &[],
+            "",
+        ),
+        make_record("dev-qt/qtbase-6.12.1", "6", "", &["X"], ""),
+        make_record(
+            "media-libs/libcanberra-0.30",
+            "0",
+            "",
+            &["+udev", "alsa"],
+            "udev? ( alsa )",
+        ),
+    ];
+    let index = RepoIndex::from_records(records, &cfg);
+    let vdb = Vdb::default();
+    let target: Atom = "kde-plasma/plasma-desktop".parse().unwrap();
+
+    let err = resolve(&[target], &cfg, &index, &vdb, &SolveOptions::default()).unwrap_err();
+    let rmerge_solver::SolverError::Conflict(report) = err else {
+        panic!("expected structured Conflict report, got {err:?}");
+    };
+    assert!(
+        report
+            .use_changes
+            .iter()
+            .any(|u| u.cpv.key() == "dev-qt/qtbase" && u.enable.iter().any(|f| f == "X")),
+        "expected USE change suggestion for dev-qt/qtbase[X], got: {:?}",
+        report.use_changes
+    );
+    assert!(
+        report
+            .required_use_violations
+            .iter()
+            .any(|v| v.cpv.key() == "media-libs/libcanberra"),
+        "expected REQUIRED_USE violation for media-libs/libcanberra, got: {:?}",
+        report.required_use_violations
+    );
+}

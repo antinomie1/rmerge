@@ -35,7 +35,8 @@ Each domain has a single authoritative crate:
 - `|| ( ... )` groups prefer installed branches first, then left-to-right satisfiable branches.
 - Blockers (`!`, `!!`) never pull unrequested packages into the dependency graph; active blockers matching planned actions are surfaced in the merge plan.
 - Reverse-dependency conflict skipping: during `--update` / `--newuse` / `--changed-use`, fixed-point checks against installed VDB `RDEPEND` trees skip conflicting upgrades/rebuilds (preserving working VDB packages) and report the blocking dependent atom.
-- Binhost integration (`--getbinpkg` / `FEATURES="getbinpkg"`): filtered `Packages` index matching over `/var/cache/edb/binhost` and `${PKGDIR}`, honoring `EMERGE_DEFAULT_OPTS` `--usepkg-exclude` / `--getbinpkg-exclude`.
+- Actionable conflict diagnostics: on unsatisfiable resolution, performs a relaxed traversal of the target dependency graph to surface copy-pasteable `/etc/portage/package.use` flag adjustments, `REQUIRED_USE` violations, and masked/unkeyworded candidates instead of raw internal solver indices.
+- Binhost integration (`--getbinpkg` / `FEATURES="getbinpkg"`): auto-fetches missing remote `Packages` indexes, matches highest-priority and newest `BUILD_ID` GPKG/XPAK entries over `/var/cache/edb/binhost` and `${PKGDIR}`, verifies `SIZE`/`BLAKE2B`/`SHA512`/`MD5`, and honors `EMERGE_DEFAULT_OPTS` `--usepkg-exclude` / `--getbinpkg-exclude`.
 - Post-solve Kahn topological sorting orders `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND` while deferring `PDEPEND` to break cycles deterministically.
 
 ## Indexing & Caching (`rmerge-repo`)
@@ -53,7 +54,9 @@ Each domain has a single authoritative crate:
 ## Concurrency, Downloads & Subprocess Reliability
 
 - **Multi-threaded downloading (`rmerge-fetch`)**:
-  - Concurrent multi-file pool (`--fetch-jobs`) across distfiles with mirror fallback and streaming Manifest verification.
+  - Expands `GENTOO_MIRRORS` using GLEP 75 BLAKE2B-hashed subdirectories (`<mirror>/distfiles/<2-hex>/<file>`) with flat fallback and `profiles/thirdpartymirrors` (`mirror://`) expansion before trying upstream `SRC_URI` endpoints.
+  - Displays live download URLs and per-file byte/speed/ETA progress bars (`indicatif::MultiProgress`), with non-TTY status fallback.
+  - Concurrent multi-file pool (`--fetch-jobs`) across distfiles with mirror fallback and streaming Manifest verification; supports `-f`/`--fetchonly`.
   - Files >= 2 MiB on HTTP Range-capable mirrors automatically split across `--download-threads` parallel Range workers writing directly to offsets via safe `FileExt::write_all_at` (zero lock contention, zero merge copy); falls back seamlessly to resumable single-stream download otherwise.
 - **Parallel DAG build scheduler (`rmerge`)**:
   - Prefetches all plan distfiles concurrently before building.
@@ -67,7 +70,7 @@ Each domain has a single authoritative crate:
 
 | Portage Path / Format | Support |
 | :--- | :--- |
-| `/etc/portage/make.conf` | Shell variable expansion, multiline quotes, `source`, incremental stacking over `make.defaults` |
+| `/etc/portage/make.conf` | Shell variable expansion, multiline quotes, `source`, incremental stacking over `make.defaults`; `EMERGE_DEFAULT_OPTS`, `INSTALL_MASK` (+ `FEATURES="nodoc noman noinfo"`), `ACCEPT_LICENSE` + `profiles/license_groups`, `GENTOO_MIRRORS`, `USE`/`USE_EXPAND`, `FEATURES` |
 | `/etc/portage/make.profile`, `/etc/portage/profile` | Recursive `parent` (`repo:path` and relative), EAPI 9 inheritance, `packages`, `use.{mask,force}`, `package.{mask,use,use.mask,use.force}` |
 | `/etc/portage/repos.conf`, `binrepos.conf` | Single file or directory, priority ordering |
 | `/etc/portage/package.{use,accept_keywords,mask,unmask,license,env}` | Single file or directory, glob atoms (`*/*::repo`, `dev-qt/*`), `USE_EXPAND:` prefix syntax |

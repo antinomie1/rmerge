@@ -125,3 +125,99 @@ fn portage_use_stable_mask_use_expand_and_keywords_parity() {
     assert!(cfg.is_binpkg_excluded(&qt_cpv, &Slot::default(), Some("gentoo")));
     assert!(!cfg.is_binpkg_excluded(&curl_cpv, &Slot::default(), Some("gentoo")));
 }
+
+#[test]
+fn make_conf_emerge_defaults_install_mask_license_and_thirdpartymirrors() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("var/db/repos/gentoo");
+    let profile = repo.join("profiles/test");
+
+    write(&profile.join("make.defaults"), "ARCH=\"amd64\"\n");
+    write(
+        &repo.join("profiles/license_groups"),
+        "FREE @FREE-SOFTWARE\nFREE-SOFTWARE MIT Apache-2.0 GPL-2\nNONFREE Proprietary\n",
+    );
+    write(
+        &repo.join("profiles/thirdpartymirrors"),
+        "gnu https://ftpmirror.gnu.org/gnu https://ftp.gnu.org/gnu\n",
+    );
+    write(
+        &root.join("etc/portage/repos.conf/gentoo.conf"),
+        &format!(
+            "[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = {}\n",
+            repo.display()
+        ),
+    );
+    fs::create_dir_all(root.join("etc/portage")).unwrap();
+    symlink(&profile, root.join("etc/portage/make.profile")).unwrap();
+    write(
+        &root.join("etc/portage/make.conf"),
+        r#"ACCEPT_KEYWORDS="amd64"
+ACCEPT_LICENSE="-* @FREE"
+FEATURES="noman nodoc"
+INSTALL_MASK="/usr/share/gtk-doc *.la"
+EMERGE_DEFAULT_OPTS="--jobs=4 --load-average=6.5 --ask --verbose --with-bdeps=y --getbinpkg --buildpkg --quiet-build --usepkg-exclude=dev-qt/*"
+"#,
+    );
+    write(
+        &root.join("etc/portage/package.license"),
+        "app-misc/prop Proprietary\n",
+    );
+
+    let cfg = PortageConfig::load(PortagePaths::new(root, root)).unwrap();
+
+    // 1. EMERGE_DEFAULT_OPTS parsing
+    assert_eq!(cfg.emerge_defaults.jobs, Some(4));
+    assert_eq!(cfg.emerge_defaults.load_average, Some(6.5));
+    assert!(cfg.emerge_defaults.ask);
+    assert!(cfg.emerge_defaults.verbose);
+    assert!(cfg.emerge_defaults.with_bdeps);
+    assert!(cfg.emerge_defaults.getbinpkg);
+    assert!(cfg.emerge_defaults.buildpkg);
+    assert!(cfg.emerge_defaults.quiet_build);
+
+    // 2. INSTALL_MASK + FEATURES="noman nodoc"
+    assert!(cfg.is_install_masked(Path::new("/usr/share/man/man1/rg.1")));
+    assert!(cfg.is_install_masked(Path::new("/usr/share/doc/pkg/README")));
+    assert!(cfg.is_install_masked(Path::new("/usr/share/gtk-doc/html/index.html")));
+    assert!(cfg.is_install_masked(Path::new("/usr/lib64/libfoo.la")));
+    assert!(!cfg.is_install_masked(Path::new("/usr/bin/rg")));
+
+    // 3. ACCEPT_LICENSE + license_groups + package.license
+    let free_cpv: Cpv = "app-misc/free-1.0".parse().unwrap();
+    let prop_cpv: Cpv = "app-misc/prop-1.0".parse().unwrap();
+    let empty_use = rmerge_config::EffectiveUse::default();
+    assert!(cfg.is_license_accepted(
+        &free_cpv,
+        &Slot::default(),
+        Some("gentoo"),
+        "MIT",
+        &empty_use
+    ));
+    assert!(!cfg.is_license_accepted(
+        &free_cpv,
+        &Slot::default(),
+        Some("gentoo"),
+        "Proprietary",
+        &empty_use
+    ));
+    assert!(cfg.is_license_accepted(
+        &prop_cpv,
+        &Slot::default(),
+        Some("gentoo"),
+        "Proprietary",
+        &empty_use
+    ));
+
+    // 4. thirdpartymirrors loaded from main repo profiles
+    assert_eq!(
+        cfg.thirdparty_mirrors.get("gnu").map(Vec::as_slice),
+        Some(
+            &[
+                "https://ftpmirror.gnu.org/gnu".to_owned(),
+                "https://ftp.gnu.org/gnu".to_owned(),
+            ][..]
+        )
+    );
+}

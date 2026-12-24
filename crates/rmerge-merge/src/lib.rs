@@ -70,7 +70,20 @@ pub fn merge_image(
     let _lock = FileLock::lock_exclusive(&lock_path)?;
 
     let root = &config.paths.root;
-    let staged = walk_staged_image(image_dir)?;
+    let mut staged = walk_staged_image(image_dir)?;
+
+    // Honor `INSTALL_MASK` and `FEATURES="nodoc noman noinfo"` from `make.conf`.
+    if !config.install_mask.is_empty() {
+        staged
+            .dirs
+            .retain(|rel| !config.is_install_masked(&PathBuf::from("/").join(rel)));
+        staged
+            .files
+            .retain(|rel| !config.is_install_masked(&PathBuf::from("/").join(rel)));
+        staged
+            .symlinks
+            .retain(|(rel, _, _)| !config.is_install_masked(&PathBuf::from("/").join(rel)));
+    }
 
     // 1. Parallel MD5 computation + ELF scan across all staged regular files.
     let file_hashes: Vec<(PathBuf, String, u64, i64)> = staged

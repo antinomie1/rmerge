@@ -52,6 +52,7 @@ pub struct BinPkgIndexEntry {
     pub use_flags: FxHashSet<CompactString>,
     pub iuse: Vec<CompactString>,
     pub rdepend: String,
+    pub md5: Option<String>,
     pub sha512: Option<String>,
     pub blake2b: Option<String>,
 }
@@ -111,24 +112,61 @@ impl BinHostIndex {
         Self::load_for_cpvs(config, &FxHashSet::default())
     }
 
-    /// Finds the highest-priority binary package matching `cpv` and exact effective USE flags
-    /// (`--binpkg-respect-use=y` semantics).
+    /// Finds the highest-priority, newest (`BUILD_ID` / `BUILD_TIME`) binary package matching
+    /// `cpv` and exact effective USE flags (`--binpkg-respect-use=y` semantics).
     pub fn find_matching(
         &self,
         cpv: &Cpv,
         eff_use: &FxHashSet<CompactString>,
         iuse: &[CompactString],
     ) -> Option<&BinPkgIndexEntry> {
-        let entries = self.by_cpv.get(cpv)?;
+        self.find_all_matching(cpv, eff_use, iuse)
+            .into_iter()
+            .next()
+    }
+
+    /// Returns all matching binary packages ordered by binrepo priority, then newest `BUILD_ID` / `BUILD_TIME`.
+    pub fn find_all_matching(
+        &self,
+        cpv: &Cpv,
+        eff_use: &FxHashSet<CompactString>,
+        iuse: &[CompactString],
+    ) -> Vec<&BinPkgIndexEntry> {
+        let Some(entries) = self.by_cpv.get(cpv) else {
+            return Vec::new();
+        };
         let declared: FxHashSet<&str> = iuse
             .iter()
             .map(|f| f.trim_start_matches(['+', '-']))
             .collect();
-        entries.iter().find(|entry| {
-            declared
+
+        // Preserve binrepo priority ordering while picking highest BUILD_ID / BUILD_TIME within each binrepo.
+        let mut by_repo: Vec<(CompactString, Vec<&BinPkgIndexEntry>)> = Vec::new();
+        for entry in entries {
+            let matches_use = declared
                 .iter()
-                .all(|&flag| eff_use.contains(flag) == entry.use_flags.contains(flag))
-        })
+                .all(|&flag| eff_use.contains(flag) == entry.use_flags.contains(flag));
+            if !matches_use {
+                continue;
+            }
+            if let Some((_, list)) = by_repo.iter_mut().find(|(r, _)| *r == entry.binrepo) {
+                list.push(entry);
+            } else {
+                by_repo.push((entry.binrepo.clone(), vec![entry]));
+            }
+        }
+
+        let mut out = Vec::new();
+        for (_, mut list) in by_repo {
+            list.sort_by(|a, b| {
+                b.build_id
+                    .unwrap_or(0)
+                    .cmp(&a.build_id.unwrap_or(0))
+                    .then_with(|| b.build_time.cmp(&a.build_time))
+            });
+            out.extend(list);
+        }
+        out
     }
 }
 
@@ -198,6 +236,7 @@ fn parse_packages_index_filtered(
             use_flags,
             iuse,
             rdepend: fields.get("RDEPEND").copied().unwrap_or("").to_owned(),
+            md5: fields.get("MD5").map(|&s| s.to_owned()),
             sha512: fields.get("SHA512").map(|&s| s.to_owned()),
             blake2b: fields.get("BLAKE2B").map(|&s| s.to_owned()),
         });
@@ -690,5 +729,46 @@ mod tests {
         let extracted = dir.path().join("extracted");
         unpack_binpkg_image(&out, &extracted).unwrap();
         assert!(extracted.join("image/usr/bin/demo").is_file());
+    }
+
+    #[test]
+    fn binhost_index_prefers_newest_build_id_within_priority_order() {
+        let packages_raw = "\
+VERSION: 1
+
+CPV: sys-apps/ripgrep-15.2.0
+SLOT: 0
+BUILD_ID: 1
+BUILD_TIME: 100
+SIZE: 1000
+PATH: sys-apps/ripgrep/ripgrep-15.2.0-1.gpkg.tar
+USE: pcre
+IUSE: debug +pcre
+
+CPV: sys-apps/ripgrep-15.2.0
+SLOT: 0
+BUILD_ID: 2
+BUILD_TIME: 200
+SIZE: 1001
+PATH: sys-apps/ripgrep/ripgrep-15.2.0-2.gpkg.tar
+USE: pcre
+IUSE: debug +pcre
+";
+        let mut by_cpv: FxHashMap<Cpv, Vec<BinPkgIndexEntry>> = FxHashMap::default();
+        for e in parse_packages_index(packages_raw, "gentoo-official") {
+            by_cpv.entry(e.cpv.clone()).or_default().push(e);
+        }
+        let idx = BinHostIndex { by_cpv };
+        let cpv: Cpv = "sys-apps/ripgrep-15.2.0".parse().unwrap();
+        let eff_use: FxHashSet<CompactString> =
+            [CompactString::const_new("pcre")].into_iter().collect();
+        let iuse = vec![
+            CompactString::const_new("debug"),
+            CompactString::const_new("+pcre"),
+        ];
+        let matched = idx.find_all_matching(&cpv, &eff_use, &iuse);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].build_id, Some(2));
+        assert_eq!(matched[1].build_id, Some(1));
     }
 }

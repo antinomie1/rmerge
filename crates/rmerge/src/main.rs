@@ -15,7 +15,7 @@ use rmerge_pms::{Atom, Version};
 use rmerge_repo::{RepoIndex, Vdb, WorldFile};
 use rmerge_solver::{SolveOptions, SolverError, compute_depclean, parse_user_target, resolve};
 
-use crate::engine::{ExecuteOptions, execute_plan};
+use crate::engine::{ExecuteOptions, ensure_binhost_indexes, execute_plan};
 use crate::i18n::{Lang, Text};
 
 /// High-performance, Portage-compatible Gentoo package manager.
@@ -91,6 +91,10 @@ struct Cli {
     #[arg(short = 'o', long)]
     onlydeps: bool,
 
+    /// Download distfiles/binpkgs only without building or merging (`-f`)
+    #[arg(short = 'f', long)]
+    fetchonly: bool,
+
     /// Build GLEP 78 binary packages (`.gpkg.tar`) alongside merging
     #[arg(short = 'b', long)]
     buildpkg: bool,
@@ -99,9 +103,9 @@ struct Cli {
     #[arg(short = 'g', long)]
     getbinpkg: bool,
 
-    /// Maximum parallel package builds (`-j`)
-    #[arg(short = 'j', long, default_value_t = 1)]
-    jobs: usize,
+    /// Maximum parallel package builds (`-j`; defaults to `EMERGE_DEFAULT_OPTS` or 1)
+    #[arg(short = 'j', long)]
+    jobs: Option<usize>,
 
     /// Throttle launching parallel builds above this 1-min load average (`-l`)
     #[arg(short = 'l', long = "load-average")]
@@ -325,17 +329,39 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         );
     }
 
+    // Merge CLI flags with `EMERGE_DEFAULT_OPTS` from `/etc/portage/make.conf`.
+    let defaults = &config.emerge_defaults;
+    let effective_ask = cli.ask || defaults.ask;
+    let effective_verbose = cli.verbose || defaults.verbose;
+    let effective_with_bdeps = cli.with_bdeps || defaults.with_bdeps;
+    let effective_getbinpkg =
+        cli.getbinpkg || defaults.getbinpkg || config.has_feature("getbinpkg");
+    let effective_buildpkg = cli.buildpkg || defaults.buildpkg || config.has_feature("buildpkg");
+    let effective_jobs = cli.jobs.or(defaults.jobs).unwrap_or(1).max(1);
+    let effective_load = cli.load_average.or(defaults.load_average);
+
+    let download_opts = DownloadOptions {
+        concurrent_files: cli.fetch_jobs.max(1),
+        threads_per_file: cli.download_threads.max(1),
+        show_progress: !cli.quiet,
+        ..DownloadOptions::default()
+    };
+
+    if effective_getbinpkg && !cli.pretend {
+        ensure_binhost_indexes(&config, &download_opts, cli.quiet);
+    }
+
     let targets = expand_cli_targets(&cli.targets, &config, &index, &vdb)?;
     let solve_opts = SolveOptions {
         update: cli.update,
         deep: cli.deep,
         newuse: cli.newuse,
         changed_use: cli.changed_use,
-        with_bdeps: cli.with_bdeps,
+        with_bdeps: effective_with_bdeps,
         empty_tree: cli.empty_tree,
         nodeps: cli.nodeps,
         onlydeps: cli.onlydeps,
-        getbinpkg: cli.getbinpkg,
+        getbinpkg: effective_getbinpkg,
     };
 
     let t_solve = Instant::now();
@@ -345,32 +371,33 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
             ui::print_unmask_suggestions(&suggestions, t);
             return Err(format!("all versions masked/unkeyworded for {atom}"));
         }
+        Err(SolverError::Conflict(report)) => {
+            ui::print_conflict_report(&report, t);
+            return Ok(ExitCode::FAILURE);
+        }
         Err(e) => return Err(e.to_string()),
     };
     let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
 
-    ui::print_merge_plan(&plan, solve_ms, cli.verbose, t);
+    ui::print_merge_plan(&plan, solve_ms, effective_verbose, t);
 
     if cli.pretend || plan.actions.is_empty() {
         return Ok(ExitCode::SUCCESS);
     }
-    if cli.ask && !ui::prompt_confirm(t) {
+    if effective_ask && !ui::prompt_confirm(t) {
         println!("{}", t.cancelled());
         return Ok(ExitCode::SUCCESS);
     }
 
     let exec_opts = ExecuteOptions {
-        jobs: cli.jobs.max(1),
-        load_average: cli.load_average,
-        download: DownloadOptions {
-            concurrent_files: cli.fetch_jobs.max(1),
-            threads_per_file: cli.download_threads.max(1),
-            ..DownloadOptions::default()
-        },
+        jobs: effective_jobs,
+        load_average: effective_load,
+        download: download_opts,
+        fetchonly: cli.fetchonly,
         oneshot: cli.oneshot || cli.targets.iter().any(|s| s.starts_with('@')),
-        buildpkg: cli.buildpkg || config.has_feature("buildpkg"),
+        buildpkg: effective_buildpkg,
         run_tests: config.has_feature("test"),
-        quiet: cli.quiet,
+        quiet: cli.quiet || defaults.quiet_build,
         keep_work: config.has_feature("keepwork"),
     };
     execute_plan(&plan, &targets, &config, &index, &mut vdb, &exec_opts, t)

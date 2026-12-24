@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use rmerge_pms::{Manifest, SrcUriEntry};
 use thiserror::Error;
 
-pub use download::{DownloadOptions, fetch_distfiles, fetch_url_to_file};
+pub use download::{
+    DownloadOptions, expand_distfile_urls, fetch_distfiles, fetch_url_to_file, glep75_prefix,
+};
 pub use sync::{SyncOptions, SyncReport, sync_repositories};
 
 #[derive(Debug, Error)]

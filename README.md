@@ -17,12 +17,12 @@ Portage-compatible Gentoo package manager written in Rust 2024 under the BSD 2-C
 | Crate | Responsibility |
 | :--- | :--- |
 | `rmerge-pms` | Zero-I/O PMS EAPI 0–9 models & parsers (`Version`, `Cpv`, `Atom`, `Slot`, `DepNode`, `Md5Cache`, `Manifest`) |
-| `rmerge-config` | `/etc/portage/*`, profile inheritance, incremental `make.conf`, `USE_EXPAND:`, effective USE/mask/keyword resolution |
+| `rmerge-config` | `/etc/portage/*`, profile inheritance, `make.conf` (`EMERGE_DEFAULT_OPTS`, `INSTALL_MASK`, `ACCEPT_LICENSE`, `GENTOO_MIRRORS`), `USE_EXPAND:`, effective USE/mask/keyword resolution |
 | `rmerge-repo` | Parallel repo index + `rkyv` cache, VDB reader, GPKG/XPAK binpkg, single-pass digests, `flock` locks |
-| `rmerge-solver` | `astral-pubgrub` dependency solver, multi-slot coexistence, `REQUIRED_USE`, `--depclean` |
+| `rmerge-solver` | `astral-pubgrub` dependency solver, multi-slot coexistence, `REQUIRED_USE`, actionable conflict diagnostics, `--depclean` |
 | `rmerge-ebuild` | Clean-room PMS shell shim, `/bin/bash` phase runner, Unix socket IPC, Landlock + namespace sandbox |
 | `rmerge-merge` | Atomic `${D}` -> `${ROOT}` merge/unmerge, `collision-protect`, `CONFIG_PROTECT`, `goblin` ELF scan, VDB commit |
-| `rmerge-fetch` | Parallel multi-mirror distfile fetcher (`ureq` + `rustls`), Manifest verification, `git`/`rsync` repo sync |
+| `rmerge-fetch` | Parallel multi-mirror distfile fetcher (`GENTOO_MIRRORS` GLEP 75 + `thirdpartymirrors`, live URL/progress), Manifest verification, `git`/`rsync` repo sync |
 | `rmerge` | Facade CLI (`emerge`-compatible flags + subcommands), i18n, terminal UI, build execution engine |
 
 ## Build & Verify
@@ -45,6 +45,9 @@ rmerge -S "text search"
 
 # Pretend world upgrade with USE diffs
 rmerge -pvuDN @world
+
+# Download distfiles / binpkgs only (with GLEP 75 mirrors and Manifest verification)
+rmerge -fv sys-apps/ripgrep
 
 # Install with confirmation, parallel builds, multi-threaded downloads, and GPKG output
 rmerge -avb -j4 -l8 --fetch-jobs 4 --download-threads 4 sys-apps/ripgrep

@@ -1,5 +1,6 @@
 #![doc = "Portage `/etc/portage` configuration and Gentoo profile inheritance loader."]
 
+pub mod license;
 pub mod profile;
 pub mod repos_conf;
 pub mod shell_vars;
@@ -13,9 +14,26 @@ use rmerge_pms::{Atom, Cpv, Slot};
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 
+pub use license::LicenseGroups;
 pub use profile::ProfileStack;
 pub use repos_conf::{BinRepoConfig, RepoConfig, ReposConfig};
 pub use user_rules::{AtomRule, UserRules};
+
+/// Default CLI options parsed from `EMERGE_DEFAULT_OPTS` in `/etc/portage/make.conf`.
+#[derive(Debug, Clone, Default)]
+pub struct EmergeDefaultOpts {
+    pub jobs: Option<usize>,
+    pub load_average: Option<f64>,
+    pub quiet_build: bool,
+    pub ask: bool,
+    pub verbose: bool,
+    pub with_bdeps: bool,
+    pub getbinpkg: bool,
+    pub buildpkg: bool,
+    pub keep_going: bool,
+    pub usepkg_exclude: Vec<Atom>,
+    pub getbinpkg_exclude: Vec<Atom>,
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -111,8 +129,12 @@ pub struct PortageConfig {
     pub defined_use_expand_prefixes: Vec<CompactString>,
     pub implicit_iuse: FxHashSet<CompactString>,
     pub accept_keywords: Vec<CompactString>,
+    pub accept_license: Vec<CompactString>,
+    pub license_groups: LicenseGroups,
+    pub thirdparty_mirrors: FxHashMap<CompactString, Vec<String>>,
     pub features: FxHashSet<CompactString>,
-    pub getbinpkg_exclude: Vec<Atom>,
+    pub emerge_defaults: EmergeDefaultOpts,
+    pub install_mask: Vec<String>,
     pub config_protect: Vec<String>,
     pub config_protect_mask: Vec<String>,
     pub distdir: PathBuf,
@@ -143,18 +165,30 @@ impl PortageConfig {
             }
         }
 
-        // Apply incremental USE/ACCEPT_KEYWORDS/FEATURES from environment if set.
+        // Apply incremental/override variables from process environment if set.
         for key in [
             "USE",
             "ACCEPT_KEYWORDS",
+            "ACCEPT_LICENSE",
             "FEATURES",
+            "INSTALL_MASK",
+            "EMERGE_DEFAULT_OPTS",
+            "GENTOO_MIRRORS",
             "MAKEOPTS",
             "DISTDIR",
             "PKGDIR",
             "PORTAGE_TMPDIR",
         ] {
             if let Ok(env_val) = std::env::var(key) {
-                if matches!(key, "USE" | "ACCEPT_KEYWORDS" | "FEATURES") {
+                if matches!(
+                    key,
+                    "USE"
+                        | "ACCEPT_KEYWORDS"
+                        | "ACCEPT_LICENSE"
+                        | "FEATURES"
+                        | "INSTALL_MASK"
+                        | "EMERGE_DEFAULT_OPTS"
+                ) {
                     let prev = vars.get(key).cloned().unwrap_or_default();
                     vars.insert(key.to_owned(), format!("{prev} {env_val}"));
                 } else {
@@ -232,15 +266,50 @@ impl PortageConfig {
             }
         }
 
-        let getbinpkg_exclude =
-            parse_binpkg_excludes(vars.get("EMERGE_DEFAULT_OPTS").map_or("", String::as_str));
+        let emerge_defaults =
+            parse_emerge_default_opts(vars.get("EMERGE_DEFAULT_OPTS").map_or("", String::as_str));
 
         let accept_keywords = vars.get("ACCEPT_KEYWORDS").map_or_else(
             || vec![CompactString::const_new("amd64")],
             |s| s.split_whitespace().map(CompactString::new).collect(),
         );
 
+        let accept_license = vars.get("ACCEPT_LICENSE").map_or_else(
+            || {
+                vec![
+                    CompactString::const_new("-*"),
+                    CompactString::const_new("@FREE"),
+                ]
+            },
+            |s| s.split_whitespace().map(CompactString::new).collect(),
+        );
+
+        let (license_groups, thirdparty_mirrors) = repos.main().map_or_else(
+            || (LicenseGroups::default(), FxHashMap::default()),
+            |main| {
+                let profiles_dir = main.location.join("profiles");
+                (
+                    LicenseGroups::load(&profiles_dir.join("license_groups")),
+                    license::load_thirdparty_mirrors(&profiles_dir.join("thirdpartymirrors")),
+                )
+            },
+        );
+
         let features = parse_incremental_set(vars.get("FEATURES").map_or("", String::as_str));
+
+        let mut install_mask: Vec<String> = vars
+            .get("INSTALL_MASK")
+            .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
+            .unwrap_or_default();
+        if features.contains("nodoc") {
+            install_mask.push("/usr/share/doc".to_owned());
+        }
+        if features.contains("noman") {
+            install_mask.push("/usr/share/man".to_owned());
+        }
+        if features.contains("noinfo") {
+            install_mask.push("/usr/share/info".to_owned());
+        }
 
         let config_protect: Vec<String> = vars.get("CONFIG_PROTECT").map_or_else(
             || vec!["/etc".to_owned()],
@@ -277,8 +346,12 @@ impl PortageConfig {
             defined_use_expand_prefixes,
             implicit_iuse,
             accept_keywords,
+            accept_license,
+            license_groups,
+            thirdparty_mirrors,
             features,
-            getbinpkg_exclude,
+            emerge_defaults,
+            install_mask,
             config_protect,
             config_protect_mask,
             distdir,
@@ -425,9 +498,50 @@ impl PortageConfig {
 
     /// Returns true if `cpv` is excluded from binary package installation by `EMERGE_DEFAULT_OPTS`.
     pub fn is_binpkg_excluded(&self, cpv: &Cpv, slot: &Slot, repo: Option<&str>) -> bool {
-        self.getbinpkg_exclude
+        self.emerge_defaults
+            .getbinpkg_exclude
             .iter()
+            .chain(&self.emerge_defaults.usepkg_exclude)
             .any(|a| a.matches_pkg(cpv, slot, repo))
+    }
+
+    /// Evaluates `ACCEPT_LICENSE` + `/etc/portage/package.license` + `profiles/license_groups`.
+    pub fn is_license_accepted(
+        &self,
+        cpv: &Cpv,
+        slot: &Slot,
+        repo: Option<&str>,
+        license_expr: &str,
+        eff_use: &EffectiveUse,
+    ) -> bool {
+        let mut tokens = self.accept_license.clone();
+        for rule in &self.rules.package_license {
+            if rule.atom.matches_pkg(cpv, slot, repo) {
+                tokens.extend(rule.values.iter().cloned());
+            }
+        }
+        self.license_groups
+            .is_expr_accepted(license_expr, &tokens, |f| eff_use.is_enabled(f))
+    }
+
+    /// Checks whether an absolute logical path (e.g. `/usr/share/man/man1/foo.1`) is masked
+    /// by `INSTALL_MASK` or `FEATURES="nodoc noman noinfo"`.
+    pub fn is_install_masked(&self, abs_path: &Path) -> bool {
+        if self.install_mask.is_empty() {
+            return false;
+        }
+        let p = abs_path.to_string_lossy();
+        let mut masked = false;
+        for pat in &self.install_mask {
+            if let Some(neg) = pat.strip_prefix('-') {
+                if match_install_mask_pattern(neg, &p) {
+                    masked = false;
+                }
+            } else if match_install_mask_pattern(pat, &p) {
+                masked = true;
+            }
+        }
+        masked
     }
 
     /// Computes effective USE flags for a package following PMS Section 11.1 precedence:
@@ -597,29 +711,127 @@ fn path_under(path: &str, prefix: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
-fn parse_binpkg_excludes(opts: &str) -> Vec<Atom> {
-    let mut out = Vec::new();
+fn match_install_mask_pattern(pat: &str, abs_path: &str) -> bool {
+    if pat.starts_with('/') {
+        let clean = pat.trim_end_matches('/');
+        if clean.contains('*') {
+            simple_glob(clean, abs_path)
+        } else {
+            path_under(abs_path, clean)
+        }
+    } else {
+        let fname = abs_path.rsplit('/').next().unwrap_or(abs_path);
+        simple_glob(pat, fname)
+    }
+}
+
+fn simple_glob(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = text;
+    if let Some(first) = parts.first()
+        && !first.is_empty()
+    {
+        let Some(after) = rest.strip_prefix(first) else {
+            return false;
+        };
+        rest = after;
+    }
+    if let Some(last) = parts.last()
+        && !last.is_empty()
+    {
+        let Some(before) = rest.strip_suffix(last) else {
+            return false;
+        };
+        rest = before;
+    }
+    for mid in &parts[1..parts.len().saturating_sub(1)] {
+        if mid.is_empty() {
+            continue;
+        }
+        let Some(idx) = rest.find(mid) else {
+            return false;
+        };
+        rest = &rest[idx + mid.len()..];
+    }
+    true
+}
+
+fn parse_emerge_default_opts(opts: &str) -> EmergeDefaultOpts {
+    let mut out = EmergeDefaultOpts::default();
     let mut tokens = opts.split_whitespace().peekable();
     while let Some(tok) = tokens.next() {
-        let rest = tok
-            .strip_prefix("--usepkg-exclude=")
-            .or_else(|| tok.strip_prefix("--getbinpkg-exclude="));
-        if let Some(val) = rest {
-            for item in val.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("--jobs=") {
+            out.jobs = v.parse().ok();
+        } else if tok == "--jobs" || tok == "-j" {
+            if let Some(&next) = tokens.peek()
+                && let Ok(n) = next.parse::<usize>()
+            {
+                out.jobs = Some(n);
+                tokens.next();
+            }
+        } else if let Some(v) = tok.strip_prefix("-j") {
+            out.jobs = v.parse().ok();
+        } else if let Some(v) = tok.strip_prefix("--load-average=") {
+            out.load_average = v.parse().ok();
+        } else if tok == "--load-average" || tok == "-l" {
+            if let Some(&next) = tokens.peek()
+                && let Ok(f) = next.parse::<f64>()
+            {
+                out.load_average = Some(f);
+                tokens.next();
+            }
+        } else if let Some(v) = tok.strip_prefix("--usepkg-exclude=") {
+            for item in v.split_whitespace() {
                 if let Ok(a) = item.parse::<Atom>() {
-                    out.push(a);
+                    out.usepkg_exclude.push(a);
                 }
             }
-        } else if matches!(tok, "--usepkg-exclude" | "--getbinpkg-exclude") {
+        } else if tok == "--usepkg-exclude" {
             while let Some(&next) = tokens.peek() {
                 if next.starts_with('-') {
                     break;
                 }
                 if let Ok(a) = next.parse::<Atom>() {
-                    out.push(a);
+                    out.usepkg_exclude.push(a);
                 }
                 tokens.next();
             }
+        } else if let Some(v) = tok.strip_prefix("--getbinpkg-exclude=") {
+            for item in v.split_whitespace() {
+                if let Ok(a) = item.parse::<Atom>() {
+                    out.getbinpkg_exclude.push(a);
+                }
+            }
+        } else if tok == "--getbinpkg-exclude" {
+            while let Some(&next) = tokens.peek() {
+                if next.starts_with('-') {
+                    break;
+                }
+                if let Ok(a) = next.parse::<Atom>() {
+                    out.getbinpkg_exclude.push(a);
+                }
+                tokens.next();
+            }
+        } else if matches!(tok, "--quiet-build" | "--quiet-build=y") {
+            out.quiet_build = true;
+        } else if matches!(tok, "--ask" | "-a") {
+            out.ask = true;
+        } else if matches!(tok, "--verbose" | "-v") {
+            out.verbose = true;
+        } else if matches!(tok, "--with-bdeps" | "--with-bdeps=y") {
+            out.with_bdeps = true;
+        } else if matches!(tok, "--getbinpkg" | "-g") {
+            out.getbinpkg = true;
+        } else if matches!(tok, "--buildpkg" | "-b") {
+            out.buildpkg = true;
+        } else if matches!(tok, "--keep-going" | "--keep-going=y") {
+            out.keep_going = true;
         }
     }
     out

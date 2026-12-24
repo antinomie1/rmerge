@@ -17,12 +17,12 @@
 | Crate | 职责 |
 | :--- | :--- |
 | `rmerge-pms` | 零 I/O PMS EAPI 0–9 模型与解析器（`Version`、`Cpv`、`Atom`、`Slot`、`DepNode`、`Md5Cache`、`Manifest`） |
-| `rmerge-config` | `/etc/portage/*`、Profile 多级继承、增量 `make.conf`、`USE_EXPAND:` 与包级有效 USE/mask/keyword 解析 |
+| `rmerge-config` | `/etc/portage/*`、Profile 继承、`make.conf`（`EMERGE_DEFAULT_OPTS`、`INSTALL_MASK`、`ACCEPT_LICENSE`、`GENTOO_MIRRORS`）、`USE_EXPAND:` 与包级有效 USE/mask/keyword 解析 |
 | `rmerge-repo` | 并行仓库索引与 `rkyv` 缓存、VDB 读取、GPKG/XPAK 二进制包、单遍多算法摘要、`flock` 锁 |
-| `rmerge-solver` | `astral-pubgrub` 依赖求解、多槽位共存、`REQUIRED_USE` 校验、`--depclean` 可达性分析 |
+| `rmerge-solver` | `astral-pubgrub` 依赖求解、多槽位共存、`REQUIRED_USE` 校验、可读冲突诊断与 USE 修复建议、`--depclean` 可达性分析 |
 | `rmerge-ebuild` | 净室 PMS Shell 辅助库、`/bin/bash` 阶段调度、Unix Socket IPC、Landlock + Namespace 沙箱 |
 | `rmerge-merge` | `${D}` 到 `${ROOT}` 原子合并与卸载、`collision-protect`、`CONFIG_PROTECT`、`goblin` ELF 扫描、VDB 原子落盘 |
-| `rmerge-fetch` | 并行多镜像 distfile 下载（`ureq` + `rustls`）、Manifest 校验、`git`/`rsync` 仓库同步 |
+| `rmerge-fetch` | 并行多镜像 distfile 下载（`GENTOO_MIRRORS` GLEP 75 + `thirdpartymirrors`、实时 URL 与进度条）、Manifest 校验、`git`/`rsync` 仓库同步 |
 | `rmerge` | 门面 CLI（兼容 `emerge` 参数与现代子命令）、i18n、终端输出、构建执行引擎 |
 
 ## 构建与检查
@@ -45,6 +45,9 @@ rmerge -S "search"
 
 # 模拟完整 @world 更新并展示 USE 变化
 rmerge -pvuDN @world
+
+# 仅下载源码包或二进制包（支持 GLEP 75 镜像与 Manifest 校验）
+rmerge -fv sys-apps/ripgrep
 
 # 交互确认安装（并发构建、多线程分段下载并生成 GLEP 78 GPKG 二进制包）
 rmerge -avb -j4 -l8 --fetch-jobs 4 --download-threads 4 sys-apps/ripgrep

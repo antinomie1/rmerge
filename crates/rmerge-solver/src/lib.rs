@@ -1,6 +1,7 @@
 #![doc = "High-speed Gentoo dependency solver powered by `astral-pubgrub`."]
 
 pub mod depclean;
+pub mod diagnose;
 pub mod graph;
 pub mod provider;
 
@@ -14,6 +15,7 @@ use rustc_hash::FxHashSet;
 use thiserror::Error;
 
 pub use depclean::{DepcleanPlan, compute_depclean};
+pub use diagnose::{ConflictReport, RequiredUseViolation, UseChangeNeeded};
 
 #[derive(Debug, Error)]
 pub enum SolverError {
@@ -26,8 +28,8 @@ pub enum SolverError {
         atom: String,
         suggestions: Vec<UnmaskSuggestion>,
     },
-    #[error("dependency conflict:\n{0}")]
-    Conflict(String),
+    #[error("dependency conflict")]
+    Conflict(Box<ConflictReport>),
     #[error("REQUIRED_USE unsatisfied for {cpv}: {expr}")]
     RequiredUseUnsatisfied { cpv: String, expr: String },
     #[error("internal solver error: {0}")]

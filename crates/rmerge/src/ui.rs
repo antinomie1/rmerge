@@ -6,7 +6,8 @@ use owo_colors::{OwoColorize, Stream, Style};
 use rmerge_config::PortageConfig;
 use rmerge_repo::{EbuildRecord, RepoIndex, Vdb};
 use rmerge_solver::{
-    ActionKind, DepcleanPlan, MergePlan, PlannedAction, SuggestionKind, UnmaskSuggestion,
+    ActionKind, ConflictReport, DepcleanPlan, MergePlan, PlannedAction, SuggestionKind,
+    UnmaskSuggestion,
 };
 
 use crate::i18n::{Lang, Text};
@@ -270,6 +271,21 @@ pub fn print_info(config: &PortageConfig, index: &RepoIndex, vdb: &Vdb, t: Text)
         ("CFLAGS", config.var("CFLAGS").unwrap_or("").to_owned()),
         ("MAKEOPTS", config.var("MAKEOPTS").unwrap_or("").to_owned()),
         (
+            "EMERGE_DEFAULT_OPTS",
+            config.var("EMERGE_DEFAULT_OPTS").unwrap_or("").to_owned(),
+        ),
+        ("INSTALL_MASK", config.install_mask.join(" ")),
+        (
+            "ACCEPT_LICENSE",
+            config
+                .accept_license
+                .iter()
+                .map(CompactString::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        ("GENTOO_MIRRORS", config.gentoo_mirrors().join(" ")),
+        (
             "Repositories",
             config
                 .repos
@@ -346,6 +362,95 @@ pub fn print_unmask_suggestions(suggestions: &[UnmaskSuggestion], t: Text) {
         };
         eprintln!("  {file}: {}", s.detail);
     }
+}
+
+/// Renders a Portage-grade structured dependency conflict report (`package.use`, `REQUIRED_USE`,
+/// masked/missing deps) in both English and Simplified Chinese.
+pub fn print_conflict_report(report: &ConflictReport, t: Text) {
+    let mut printed_structured = false;
+
+    if !report.use_changes.is_empty() {
+        printed_structured = true;
+        eprintln!(
+            "\n{}",
+            styled_err(t.use_changes_header(), Style::new().yellow().bold())
+        );
+        for change in &report.use_changes {
+            for parent in &change.required_by {
+                eprintln!(
+                    "  {}",
+                    styled_err(&format!("# required by {parent}"), Style::new().dimmed())
+                );
+            }
+            let mut flags = Vec::new();
+            for f in &change.enable {
+                flags.push(f.to_string());
+            }
+            for f in &change.disable {
+                flags.push(format!("-{f}"));
+            }
+            eprintln!(
+                "  {} {}",
+                styled_err(&format!(">={}", change.cpv), Style::new().bold()),
+                styled_err(&flags.join(" "), Style::new().green().bold())
+            );
+        }
+    }
+
+    if !report.required_use_violations.is_empty() {
+        printed_structured = true;
+        eprintln!(
+            "\n{}",
+            styled_err(t.req_use_header(), Style::new().red().bold())
+        );
+        for v in &report.required_use_violations {
+            eprintln!(
+                "  * {}::{}  USE=\"{}\"",
+                styled_err(&v.cpv.to_string(), Style::new().bold()),
+                v.repo,
+                v.enabled_flags
+                    .iter()
+                    .map(CompactString::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            eprintln!(
+                "    REQUIRED_USE: {}",
+                styled_err(&v.expr, Style::new().yellow())
+            );
+            if let Some(parent) = &v.required_by {
+                eprintln!(
+                    "    {}",
+                    styled_err(&format!("(required by {parent})"), Style::new().dimmed())
+                );
+            }
+        }
+    }
+
+    if !report.unmask_suggestions.is_empty() {
+        printed_structured = true;
+        print_unmask_suggestions(&report.unmask_suggestions, t);
+    }
+
+    if !report.missing_deps.is_empty() {
+        printed_structured = true;
+        eprintln!(
+            "\n{}",
+            styled_err(t.missing_deps_header(), Style::new().red().bold())
+        );
+        for (parent, atom) in &report.missing_deps {
+            if let Some(p) = parent {
+                eprintln!("  * {atom} (required by {p})");
+            } else {
+                eprintln!("  * {atom}");
+            }
+        }
+    }
+
+    if !printed_structured && !report.summary.is_empty() {
+        eprintln!("\n{}", report.summary);
+    }
+    eprintln!();
 }
 
 pub fn print_post_merge_notices(protected: &[PathBuf], preserved: &[PathBuf], t: Text) {

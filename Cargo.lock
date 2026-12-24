@@ -966,6 +966,10 @@ dependencies = [
 name = "rmerge-fetch"
 version = "0.1.0"
 dependencies = [
+ "blake2",
+ "hex",
+ "indicatif",
+ "owo-colors",
  "rayon",
  "rmerge-config",
  "rmerge-pms",
