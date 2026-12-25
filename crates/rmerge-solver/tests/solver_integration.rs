@@ -366,3 +366,68 @@ fn solver_enforces_accept_license_and_suggests_package_license() {
         other => panic!("expected AllMasked with License suggestion, got {other:?}"),
     }
 }
+
+#[test]
+fn targeted_depclean_blocks_needed_deps_and_allows_unneeded_and_co_removal() {
+    let (_dir, cfg) = empty_config();
+    let mk_pkg = |cpv: &str, rdepend: &str| InstalledPkg {
+        cpv: cpv.parse().unwrap(),
+        eapi: Eapi::Eapi8,
+        slot: Slot::default(),
+        repository: "gentoo".into(),
+        use_flags: FxHashSet::default(),
+        iuse: Vec::new(),
+        rdepend: rdepend.to_owned(),
+        pdepend: String::new(),
+        bdepend: String::new(),
+        idepend: String::new(),
+        depend: String::new(),
+        description: String::new(),
+        counter: 1,
+        build_id: None,
+        size: 100,
+        build_time: 0,
+        needed_elf2: Vec::new(),
+        provides: String::new(),
+        requires: String::new(),
+        vdb_dir: PathBuf::new(),
+    };
+
+    let vdb = Vdb::from_packages(vec![
+        mk_pkg("app-misc/jq-1.8.2", "dev-libs/oniguruma"),
+        mk_pkg("dev-libs/oniguruma-6.9.10", ""),
+    ]);
+
+    // 1. Single-package depclean on `oniguruma` MUST be blocked because `jq` requires it.
+    let plan_blocked = rmerge_solver::compute_depclean_targets(
+        &cfg,
+        &vdb,
+        &["dev-libs/oniguruma".parse().unwrap()],
+    );
+    assert_eq!(plan_blocked.removable.len(), 0);
+    assert_eq!(plan_blocked.blocked.len(), 1);
+    assert_eq!(
+        plan_blocked.blocked[0].target.to_string(),
+        "dev-libs/oniguruma-6.9.10"
+    );
+    assert_eq!(plan_blocked.blocked[0].needed_by[0].0, "app-misc/jq-1.8.2");
+
+    // 2. Single-package depclean on `jq` succeeds because nothing else depends on it.
+    let plan_ok =
+        rmerge_solver::compute_depclean_targets(&cfg, &vdb, &["app-misc/jq".parse().unwrap()]);
+    assert_eq!(plan_ok.removable.len(), 1);
+    assert_eq!(plan_ok.removable[0].to_string(), "app-misc/jq-1.8.2");
+    assert_eq!(plan_ok.blocked.len(), 0);
+
+    // 3. Co-removal `rmerge -c app-misc/jq dev-libs/oniguruma` removes BOTH cleanly!
+    let plan_both = rmerge_solver::compute_depclean_targets(
+        &cfg,
+        &vdb,
+        &[
+            "app-misc/jq".parse().unwrap(),
+            "dev-libs/oniguruma".parse().unwrap(),
+        ],
+    );
+    assert_eq!(plan_both.removable.len(), 2);
+    assert_eq!(plan_both.blocked.len(), 0);
+}

@@ -14,7 +14,7 @@ use rmerge_repo::{EbuildRecord, InstalledPkg, RepoIndex, Vdb};
 use rustc_hash::FxHashSet;
 use thiserror::Error;
 
-pub use depclean::{DepcleanPlan, compute_depclean};
+pub use depclean::{DepcleanBlocker, DepcleanPlan, compute_depclean, compute_depclean_targets};
 pub use diagnose::{ConflictReport, RequiredUseViolation, UseChangeNeeded};
 
 #[derive(Debug, Error)]

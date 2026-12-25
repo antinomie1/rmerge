@@ -353,6 +353,31 @@ pub fn print_info(config: &PortageConfig, index: &RepoIndex, vdb: &Vdb, t: Text)
 }
 
 pub fn print_depclean(plan: &DepcleanPlan, t: Text) {
+    if !plan.blocked.is_empty() {
+        let hdr = match t.lang {
+            Lang::EnUs => "Packages protected from depclean (still needed):",
+            Lang::ZhCn => "以下软件包仍被依赖，无法清理：",
+        };
+        out_line(&format!(
+            "\n  {}",
+            styled_out(hdr, Style::new().yellow().bold())
+        ));
+        for b in &plan.blocked {
+            out_line(&format!(
+                "  {} {}",
+                styled_out("*", Style::new().yellow().bold()),
+                styled_out(&b.target.to_string(), Style::new().bold())
+            ));
+            for (dep, atom) in &b.needed_by {
+                out_line(&format!(
+                    "      {} {} ({atom})",
+                    styled_out("<-", Style::new().dimmed()),
+                    dep
+                ));
+            }
+        }
+    }
+
     if plan.removable.is_empty() {
         out_line(&styled_out(t.depclean_empty(), Style::new().green()));
         return;

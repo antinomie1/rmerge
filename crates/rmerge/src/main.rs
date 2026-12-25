@@ -15,7 +15,10 @@ use rmerge_fetch::{
 use rmerge_merge::unmerge_package;
 use rmerge_pms::{Atom, Version};
 use rmerge_repo::{RepoIndex, Vdb, WorldFile};
-use rmerge_solver::{SolveOptions, SolverError, compute_depclean, parse_user_target, resolve};
+use rmerge_solver::{
+    SolveOptions, SolverError, compute_depclean, compute_depclean_targets, parse_user_target,
+    resolve,
+};
 
 use crate::engine::{ExecuteOptions, execute_plan};
 use crate::i18n::{Lang, Text};
@@ -42,11 +45,11 @@ struct Cli {
 
     // --- Emerge-compatible flags ---
     /// Ask for confirmation before proceeding
-    #[arg(short = 'a', long)]
+    #[arg(short = 'a', long, global = true)]
     ask: bool,
 
     /// Display merge plan without making changes
-    #[arg(short = 'p', long)]
+    #[arg(short = 'p', long, global = true)]
     pretend: bool,
 
     /// Show detailed USE flags and version transitions
@@ -195,8 +198,11 @@ enum Commands {
     },
     /// Rebuild binary metadata index cache (`/var/cache/rmerge/index.rkyv`)
     Cache,
-    /// Remove unused packages unreachable from `@world` / `@system`
-    Depclean,
+    /// Remove unused packages unreachable from `@world` / `@system`, or safely clean specific atoms
+    Depclean {
+        /// Optional package atoms to safely depclean (omit for full system depclean)
+        targets: Vec<String>,
+    },
     /// Internal ebuild IPC helper entrypoint
     #[command(name = "__helper", hide = true)]
     Helper {
@@ -299,7 +305,9 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
                 ui::print_search_results(&hits, &vdb, t);
                 Ok(ExitCode::SUCCESS)
             }
-            Commands::Depclean => run_depclean(&config, cli.pretend, cli.ask, t),
+            Commands::Depclean { targets } => {
+                run_depclean(&config, targets, cli.pretend, cli.ask, t)
+            }
             Commands::Helper { .. } | Commands::SandboxExec { .. } => unreachable!(),
         };
     }
@@ -348,7 +356,7 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if cli.depclean {
-        return run_depclean(&config, cli.pretend, cli.ask, t);
+        return run_depclean(&config, &cli.targets, cli.pretend, cli.ask, t);
     }
     if cli.unmerge {
         return run_unmerge(&config, &cli.targets, cli.pretend, cli.ask, t);
@@ -616,30 +624,76 @@ fn run_cache_rebuild(config: &PortageConfig, t: Text) -> Result<ExitCode, String
     Ok(ExitCode::SUCCESS)
 }
 
+fn resolve_vdb_atom(raw: &str, vdb: &Vdb) -> Result<Atom, String> {
+    if raw.contains('/') {
+        return raw
+            .parse::<Atom>()
+            .map_err(|_| format!("invalid package atom: {raw}"));
+    }
+    let mut keys: Vec<String> = vdb
+        .packages
+        .iter()
+        .filter(|p| p.cpv.package.as_str() == raw)
+        .map(|p| p.cpv.key().to_string())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    match keys.as_slice() {
+        [] => Err(format!("no installed package matching '{raw}'")),
+        [only] => only
+            .parse::<Atom>()
+            .map_err(|_| format!("invalid package atom: {only}")),
+        many => Err(format!(
+            "ambiguous package name '{raw}'; installed matches: {}",
+            many.join(", ")
+        )),
+    }
+}
+
 fn run_depclean(
     config: &PortageConfig,
+    raw_targets: &[String],
     pretend: bool,
     ask: bool,
     t: Text,
 ) -> Result<ExitCode, String> {
     let vdb = Vdb::load(&config.paths.vdb_dir()).map_err(|e| e.to_string())?;
-    let world = WorldFile::load(&config.paths.world_file()).map_err(|e| e.to_string())?;
-    let plan = compute_depclean(config, &vdb, &world);
+    let world_path = config.paths.world_file();
+    let mut world = WorldFile::load(&world_path).map_err(|e| e.to_string())?;
+
+    let targeted = !raw_targets.is_empty();
+    let plan = if targeted {
+        let mut atoms = Vec::with_capacity(raw_targets.len());
+        for raw in raw_targets {
+            atoms.push(resolve_vdb_atom(raw, &vdb)?);
+        }
+        compute_depclean_targets(config, &vdb, &atoms)
+    } else {
+        compute_depclean(config, &vdb, &world)
+    };
     ui::print_depclean(&plan, t);
 
     if pretend || plan.removable.is_empty() {
         return Ok(ExitCode::SUCCESS);
     }
-    if ask && !ui::prompt_confirm(t) {
+    let effective_ask = ask || config.emerge_defaults.ask;
+    if effective_ask && !ui::prompt_confirm(t) {
         println!("{}", t.cancelled());
         return Ok(ExitCode::SUCCESS);
     }
 
+    let mut world_changed = false;
     for cpv in &plan.removable {
         if let Some(pkg) = vdb.get_cpv(cpv) {
             let report = unmerge_package(pkg, config, &vdb).map_err(|e| e.to_string())?;
             println!("  [-] {} ({} files)", report.cpv, report.removed_files);
+            if targeted && world.remove(&cpv.key()) {
+                world_changed = true;
+            }
         }
+    }
+    if world_changed {
+        world.save(&world_path).map_err(|e| e.to_string())?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -654,9 +708,7 @@ fn run_unmerge(
     let vdb = Vdb::load(&config.paths.vdb_dir()).map_err(|e| e.to_string())?;
     let mut to_remove = Vec::new();
     for raw in raw_targets {
-        let atom: Atom = raw
-            .parse()
-            .map_err(|_| format!("invalid package atom: {raw}"))?;
+        let atom = resolve_vdb_atom(raw, &vdb)?;
         for pkg in vdb.find_matching(&atom) {
             to_remove.push(pkg.cpv.clone());
         }
