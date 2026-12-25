@@ -134,16 +134,78 @@ impl Text {
         self.pick("Fetching", "下载源码")
     }
 
+    pub const fn fetching_binpkg(self) -> &'static str {
+        self.pick("Fetching binpkg", "下载二进制包")
+    }
+
     pub const fn building(self) -> &'static str {
         self.pick("Building", "正在构建")
+    }
+
+    pub const fn packaging(self) -> &'static str {
+        self.pick("Packaging", "打包二进制包")
     }
 
     pub const fn merging(self) -> &'static str {
         self.pick("Merging", "正在安装")
     }
 
+    pub const fn preparing(self) -> &'static str {
+        self.pick("Preparing", "准备中")
+    }
+
     pub const fn done(self) -> &'static str {
         self.pick("Completed", "已完成")
+    }
+
+    pub const fn binhost_updated(self) -> &'static str {
+        self.pick("updated", "已更新")
+    }
+
+    pub const fn binhost_up_to_date(self) -> &'static str {
+        self.pick("up to date", "已是最新")
+    }
+
+    pub fn format_active_jobs(self, count: usize) -> String {
+        match self.lang {
+            Lang::EnUs => format!("{count} active"),
+            Lang::ZhCn => format!("{count} 个并行任务"),
+        }
+    }
+
+    pub fn format_removed_files(self, count: usize) -> String {
+        match self.lang {
+            Lang::EnUs => format!("{count} files"),
+            Lang::ZhCn => format!("{count} 个文件"),
+        }
+    }
+
+    pub fn format_sync_summary(self, repos: &str, ebuilds: usize, ms: f64) -> String {
+        match self.lang {
+            Lang::EnUs => format!(
+                "{}: {repos} ({ebuilds} ebuilds, {ms:.1}ms)",
+                self.sync_done()
+            ),
+            Lang::ZhCn => {
+                format!(
+                    "{}: {repos}（{ebuilds} 个 ebuild，{ms:.1}ms）",
+                    self.sync_done()
+                )
+            }
+        }
+    }
+
+    pub fn format_cache_rebuilt(self, ebuilds: usize, pkgs: usize, ms: f64) -> String {
+        match self.lang {
+            Lang::EnUs => format!(
+                "{}: {ebuilds} ebuilds ({pkgs} packages) in {ms:.1}ms",
+                self.cache_rebuilt()
+            ),
+            Lang::ZhCn => format!(
+                "{}: {ebuilds} 个 ebuild（{pkgs} 个软件包），耗时 {ms:.1}ms",
+                self.cache_rebuilt()
+            ),
+        }
     }
 
     pub const fn skipped_conflicts_header(self) -> &'static str {

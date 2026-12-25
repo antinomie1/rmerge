@@ -2,14 +2,15 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use owo_colors::{OwoColorize, Stream, Style};
 use rmerge_config::PortageConfig;
-use rmerge_ebuild::EbuildRunner;
+use rmerge_ebuild::{BuildHooks, EbuildRunner};
 use rmerge_fetch::{
-    DistfileTask, DownloadOptions, build_distfile_tasks_with_restrict, fetch_distfiles,
-    fetch_url_to_file,
+    DistfileTask, DownloadOptions, build_distfile_tasks_with_restrict, fetch_distfiles_in,
+    fetch_url_to_file_in,
 };
 use rmerge_merge::merge_image;
 use rmerge_pms::dep::{flatten_active_items, parse_req_use, parse_src_uri};
@@ -66,6 +67,7 @@ pub struct ExecuteOptions {
     pub keep_going: bool,
     pub run_tests: bool,
     pub quiet: bool,
+    pub quiet_build: bool,
     pub keep_work: bool,
 }
 
@@ -88,9 +90,96 @@ impl Default for ExecuteOptions {
             keep_going: false,
             run_tests: false,
             quiet: false,
+            quiet_build: false,
             keep_work: false,
         }
     }
+}
+
+/// Tracks active worker stages so the persistent bottom progress bar always shows live status.
+struct ActiveTracker {
+    slots: Mutex<Vec<(usize, String, String)>>,
+}
+
+impl ActiveTracker {
+    const fn new() -> Self {
+        Self {
+            slots: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set(&self, job_idx: usize, cpv: &str, stage: String, pb: &ProgressBar, t: Text) {
+        if let Ok(mut guard) = self.slots.lock() {
+            if let Some(entry) = guard.iter_mut().find(|(id, _, _)| *id == job_idx) {
+                entry.2 = stage;
+            } else {
+                guard.push((job_idx, cpv.to_owned(), stage));
+            }
+            pb.set_message(Self::format_message(&guard, t));
+        }
+    }
+
+    fn clear(&self, job_idx: usize, pb: &ProgressBar, t: Text) {
+        if let Ok(mut guard) = self.slots.lock() {
+            guard.retain(|(id, _, _)| *id != job_idx);
+            if !guard.is_empty() {
+                pb.set_message(Self::format_message(&guard, t));
+            }
+        }
+    }
+
+    fn format_message(slots: &[(usize, String, String)], t: Text) -> String {
+        match slots {
+            [] => t.preparing().to_owned(),
+            [(_, cpv, stage)] => format!("{stage}: {cpv}"),
+            many => {
+                let items: Vec<String> = many
+                    .iter()
+                    .take(2)
+                    .map(|(_, cpv, stage)| {
+                        let short = cpv.rsplit('/').next().unwrap_or(cpv);
+                        format!("{short} ({stage})")
+                    })
+                    .collect();
+                let extra = if many.len() > 2 {
+                    format!(" +{}", many.len() - 2)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{} | {}{extra}",
+                    t.format_active_jobs(many.len()),
+                    items.join(", ")
+                )
+            }
+        }
+    }
+}
+
+struct ExecUi<'a> {
+    multi: &'a MultiProgress,
+    overall_pb: &'a ProgressBar,
+    tracker: &'a ActiveTracker,
+    stream_build_output: bool,
+    t: Text,
+}
+
+fn emit_line(multi: &MultiProgress, quiet: bool, msg: &str) {
+    if quiet {
+        return;
+    }
+    if multi.is_hidden() {
+        eprintln!("{msg}");
+    } else {
+        let _ = multi.println(msg);
+    }
+}
+
+fn style_err(text: &str, style: Style) -> String {
+    format!(
+        "{}",
+        text.if_supports_color(Stream::Stderr, |s| s.style(style))
+    )
 }
 
 struct SchedulerState {
@@ -122,16 +211,53 @@ pub fn execute_plan(
         return Ok(());
     }
 
-    // Stage 1: Collect & prefetch distfiles only for actions building from source.
-    // Run `fetch_distfiles` BEFORE creating the build ProgressBar so `MultiProgress`
-    // exclusively owns stderr during downloads with zero bar collision.
+    // Create a single `MultiProgress` with a persistent bottom overall progress bar.
+    // All download bars, compiler lines, and status notices render cleanly above it.
+    let multi = MultiProgress::new();
+    if opts.quiet {
+        multi.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+    let overall_pb = if opts.quiet {
+        ProgressBar::hidden()
+    } else {
+        let bar = multi.add(ProgressBar::new(plan.actions.len() as u64));
+        bar.set_style(
+            ProgressStyle::with_template(
+                "  {spinner:.cyan.bold} [{bar:26.cyan/blue}] {pos}/{len} ({elapsed_precise}) {msg}",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar())
+            .progress_chars("##-"),
+        );
+        bar.enable_steady_tick(Duration::from_millis(120));
+        bar.set_message(t.preparing().to_owned());
+        bar
+    };
+    let tracker = ActiveTracker::new();
+    let stream_build_output = !opts.quiet && !opts.quiet_build && opts.jobs <= 1;
+    let exec_ui = ExecUi {
+        multi: &multi,
+        overall_pb: &overall_pb,
+        tracker: &tracker,
+        stream_build_output,
+        t,
+    };
+
+    // Stage 1: Collect & prefetch distfiles for actions building from source,
+    // inserting per-file progress bars above the pinned bottom overall bar.
     let (all_tasks, per_action_distfiles) =
         collect_plan_distfiles(plan, index, opts.fetch_all_uri)?;
     if !all_tasks.is_empty() {
-        if !opts.quiet {
-            eprintln!("== {} ({})", t.fetching(), all_tasks.len());
+        overall_pb.set_message(format!("{} ({})", t.fetching(), all_tasks.len()));
+        if let Err(e) = fetch_distfiles_in(
+            &all_tasks,
+            config,
+            &opts.download,
+            &multi,
+            Some(&overall_pb),
+        ) {
+            overall_pb.finish_and_clear();
+            return Err(e.into());
         }
-        fetch_distfiles(&all_tasks, config, &opts.download)?;
     }
 
     // Load matching binhost metadata for any actions marked `is_binpkg`.
@@ -151,39 +277,29 @@ pub fn execute_plan(
     let dead_binhosts: Mutex<FxHashSet<String>> = Mutex::new(FxHashSet::default());
 
     if opts.fetchonly || opts.fetch_all_uri {
-        let dummy_pb = ProgressBar::hidden();
-        for action in &plan.actions {
+        for (idx, action) in plan.actions.iter().enumerate() {
             if action.is_binpkg {
                 let record = index
                     .versions_for(&action.cpv.key())
                     .find(|r| r.cpv == action.cpv && r.repo == action.repo)
                     .ok_or_else(|| EngineError::MissingRecord(action.cpv.to_string()))?;
                 let _ = fetch_binpkg_only(
+                    idx,
                     action,
                     record,
                     config,
                     &binhost,
                     &dead_binhosts,
                     opts,
-                    &dummy_pb,
-                    t,
+                    &exec_ui,
                 );
+                tracker.clear(idx, &overall_pb, t);
             }
+            overall_pb.inc(1);
         }
+        overall_pb.finish_with_message(t.done().to_owned());
         return Ok(());
     }
-
-    let pb = if opts.quiet {
-        ProgressBar::hidden()
-    } else {
-        let bar = ProgressBar::new(plan.actions.len() as u64);
-        bar.set_style(
-            ProgressStyle::with_template("  [{bar:28.cyan/blue}] {pos}/{len} {msg}")
-                .unwrap_or_else(|_| ProgressStyle::default_bar())
-                .progress_chars("##-"),
-        );
-        bar
-    };
 
     // Stage 2: Build DAG readiness graph from `PlannedAction::build_deps`.
     let n = plan.actions.len();
@@ -242,8 +358,7 @@ pub fn execute_plan(
                     &state,
                     &condvar,
                     &merge_vdb,
-                    &pb,
-                    t,
+                    &exec_ui,
                 );
             });
         }
@@ -256,11 +371,18 @@ pub fn execute_plan(
 
     let final_state = state.into_inner().expect("scheduler mutex poisoned");
     if let Some(err) = final_state.failed {
-        pb.finish_and_clear();
+        overall_pb.finish_and_clear();
         return Err(err);
     }
 
-    pb.finish_with_message(t.done().to_owned());
+    overall_pb.set_style(
+        ProgressStyle::with_template(
+            "  [{bar:26.green/blue}] {pos}/{len} ({elapsed_precise}) {msg}",
+        )
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+        .progress_chars("##-"),
+    );
+    overall_pb.finish_with_message(t.done().to_owned());
 
     // Record explicit non-oneshot targets in `/var/lib/portage/world` (skipped for `-B`).
     if !opts.oneshot && !opts.buildpkgonly && !explicit_targets.is_empty() {
@@ -297,8 +419,7 @@ fn worker_loop(
     state: &Mutex<SchedulerState>,
     condvar: &Condvar,
     merge_vdb: &Mutex<Vdb>,
-    pb: &ProgressBar,
-    t: Text,
+    exec_ui: &ExecUi<'_>,
 ) {
     loop {
         // Acquire next ready job while respecting `--load-average` throttling.
@@ -334,7 +455,9 @@ fn worker_loop(
         };
 
         let action = &plan.actions[job_idx];
+        let t_pkg = Instant::now();
         let outcome = build_and_merge_single(
+            job_idx,
             action,
             &per_action_distfiles[job_idx],
             config,
@@ -343,18 +466,35 @@ fn worker_loop(
             dead_binhosts,
             merge_vdb,
             opts,
-            pb,
-            t,
+            exec_ui,
         );
+        exec_ui
+            .tracker
+            .clear(job_idx, exec_ui.overall_pb, exec_ui.t);
 
         let mut guard = state.lock().expect("scheduler mutex poisoned");
         guard.active_workers = guard.active_workers.saturating_sub(1);
         match outcome {
-            Ok((protected, preserved)) => {
+            Ok(((protected, preserved), used_binpkg)) => {
                 guard.protected_configs.extend(protected);
                 guard.preserved_libs.extend(preserved);
                 guard.completed += 1;
-                pb.inc(1);
+                let mode = if used_binpkg { "bin" } else { "src" };
+                emit_line(
+                    exec_ui.multi,
+                    opts.quiet,
+                    &format!(
+                        "  {} {} {} {}",
+                        style_err("[ok]", Style::new().green().bold()),
+                        style_err(&format!("[{mode}]"), Style::new().dimmed()),
+                        style_err(&action.cpv.to_string(), Style::new().bold()),
+                        style_err(
+                            &format!("({:.1}s)", t_pkg.elapsed().as_secs_f64()),
+                            Style::new().dimmed()
+                        ),
+                    ),
+                );
+                exec_ui.overall_pb.inc(1);
 
                 let unlocked = std::mem::take(&mut guard.dependents[job_idx]);
                 for dep_idx in unlocked {
@@ -366,7 +506,15 @@ fn worker_loop(
             }
             Err(err) => {
                 if opts.keep_going {
-                    log_pb(pb, opts.quiet, &format!("  ! {} failed: {err}", action.cpv));
+                    emit_line(
+                        exec_ui.multi,
+                        opts.quiet,
+                        &format!(
+                            "  {} {} failed: {err}",
+                            style_err("[!]", Style::new().yellow().bold()),
+                            action.cpv
+                        ),
+                    );
                 }
                 if guard.failed.is_none() {
                     guard.failed = Some(err);
@@ -379,6 +527,7 @@ fn worker_loop(
 
 #[allow(clippy::too_many_arguments)]
 fn build_and_merge_single(
+    job_idx: usize,
     action: &PlannedAction,
     distfile_names: &[String],
     config: &PortageConfig,
@@ -387,13 +536,13 @@ fn build_and_merge_single(
     dead_binhosts: &Mutex<FxHashSet<String>>,
     merge_vdb: &Mutex<Vdb>,
     opts: &ExecuteOptions,
-    pb: &ProgressBar,
-    t: Text,
-) -> Result<MergeNotices, EngineError> {
+    exec_ui: &ExecUi<'_>,
+) -> Result<(MergeNotices, bool), EngineError> {
+    let cpv_str = action.cpv.to_string();
     let record = index
         .versions_for(&action.cpv.key())
         .find(|r| r.cpv == action.cpv && r.repo == action.repo)
-        .ok_or_else(|| EngineError::MissingRecord(action.cpv.to_string()))?;
+        .ok_or_else(|| EngineError::MissingRecord(cpv_str.clone()))?;
 
     let repo_root = index
         .repo_root(&action.repo)
@@ -402,6 +551,7 @@ fn build_and_merge_single(
     // Fast path: download, verify, unpack, and atomically merge prebuilt GPKG/XPAK binpkg.
     if action.is_binpkg
         && let Some(report) = try_install_binpkg(
+            job_idx,
             action,
             record,
             repo_root,
@@ -410,15 +560,14 @@ fn build_and_merge_single(
             dead_binhosts,
             merge_vdb,
             opts,
-            pb,
-            t,
+            exec_ui,
         )?
     {
-        return Ok(report);
+        return Ok((report, true));
     }
 
     if opts.usepkgonly || opts.getbinpkgonly {
-        return Err(EngineError::BinPkgRequired(action.cpv.to_string()));
+        return Err(EngineError::BinPkgRequired(cpv_str));
     }
 
     // Source fallback: if this action originally targeted a binpkg, ensure its distfiles are fetched.
@@ -438,28 +587,89 @@ fn build_and_merge_single(
                 primary_uri,
             );
             if !tasks.is_empty() {
-                fetch_distfiles(&tasks, config, &opts.download)?;
+                exec_ui.tracker.set(
+                    job_idx,
+                    &cpv_str,
+                    exec_ui.t.fetching().to_owned(),
+                    exec_ui.overall_pb,
+                    exec_ui.t,
+                );
+                fetch_distfiles_in(
+                    &tasks,
+                    config,
+                    &opts.download,
+                    exec_ui.multi,
+                    Some(exec_ui.overall_pb),
+                )?;
             }
         }
     }
 
-    // Build phase runs completely in parallel across workers using an immutable VDB snapshot.
-    pb.set_message(format!("{} {}", t.building(), action.cpv));
+    // Build phase runs with live phase updates on the pinned bottom bar, and streams
+    // stdout/stderr above the bar whenever sequential non-quiet mode is active.
+    exec_ui.tracker.set(
+        job_idx,
+        &cpv_str,
+        exec_ui.t.building().to_owned(),
+        exec_ui.overall_pb,
+        exec_ui.t,
+    );
     let vdb_snapshot = {
         let guard = merge_vdb.lock().expect("vdb mutex poisoned");
         Vdb::from_packages(guard.packages.clone())
     };
     let runner = EbuildRunner::new(config, &vdb_snapshot);
-    let (build_dirs, env_bz2) = runner.build_package(
+
+    let on_phase = |phase: rmerge_ebuild::EbuildPhase| {
+        let phase_name = phase.func_name();
+        exec_ui.tracker.set(
+            job_idx,
+            &cpv_str,
+            format!("{} ({phase_name})", exec_ui.t.building()),
+            exec_ui.overall_pb,
+            exec_ui.t,
+        );
+        if exec_ui.stream_build_output {
+            emit_line(
+                exec_ui.multi,
+                false,
+                &format!(
+                    "  {} {} {}",
+                    style_err(">>>", Style::new().cyan().bold()),
+                    style_err(&cpv_str, Style::new().bold()),
+                    style_err(&format!(":: {phase_name}"), Style::new().dimmed()),
+                ),
+            );
+        }
+    };
+    let on_output_line = |line: &str| {
+        emit_line(exec_ui.multi, false, line);
+    };
+    let hooks = BuildHooks {
+        on_phase: Some(&on_phase),
+        on_output_line: exec_ui
+            .stream_build_output
+            .then_some(&on_output_line as &(dyn Fn(&str) + Sync)),
+    };
+
+    let (build_dirs, env_bz2) = runner.build_package_with_hooks(
         record,
         repo_root,
         &action.use_state,
         distfile_names,
         opts.run_tests,
+        &hooks,
     )?;
 
     // Optional GLEP 78 GPKG packaging also runs in parallel before entering the merge gate.
     if opts.buildpkg || opts.buildpkgonly {
+        exec_ui.tracker.set(
+            job_idx,
+            &cpv_str,
+            exec_ui.t.packaging().to_owned(),
+            exec_ui.overall_pb,
+            exec_ui.t,
+        );
         let gpkg_out = config
             .pkgdir
             .join(record.cpv.category.as_str())
@@ -508,12 +718,18 @@ fn build_and_merge_single(
             if !opts.keep_work {
                 let _ = build_dirs.cleanup();
             }
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(((Vec::new(), Vec::new()), false));
         }
     }
 
     // Serialized atomic merge + VDB commit gate (prevents any filesystem/VDB races).
-    pb.set_message(format!("{} {}", t.merging(), action.cpv));
+    exec_ui.tracker.set(
+        job_idx,
+        &cpv_str,
+        exec_ui.t.merging().to_owned(),
+        exec_ui.overall_pb,
+        exec_ui.t,
+    );
     let ebuild_path = record.ebuild_path(repo_root);
     let report = {
         let mut vdb_guard = merge_vdb.lock().expect("vdb mutex poisoned");
@@ -539,18 +755,7 @@ fn build_and_merge_single(
         let _ = build_dirs.cleanup();
     }
 
-    Ok((report.protected_configs, report.preserved_libs))
-}
-
-fn log_pb(pb: &ProgressBar, quiet: bool, msg: &str) {
-    if quiet {
-        return;
-    }
-    if pb.is_hidden() {
-        eprintln!("{msg}");
-    } else {
-        pb.println(msg);
-    }
+    Ok(((report.protected_configs, report.preserved_libs), false))
 }
 
 fn extract_url_host(url: &str) -> Option<String> {
@@ -563,15 +768,16 @@ fn extract_url_host(url: &str) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 fn fetch_binpkg_only(
+    job_idx: usize,
     action: &PlannedAction,
     record: &rmerge_repo::EbuildRecord,
     config: &PortageConfig,
     binhost: &BinHostIndex,
     dead_binhosts: &Mutex<FxHashSet<String>>,
     opts: &ExecuteOptions,
-    pb: &ProgressBar,
-    t: Text,
+    exec_ui: &ExecUi<'_>,
 ) -> Option<PathBuf> {
+    let cpv_str = action.cpv.to_string();
     let local_only = (opts.usepkg || opts.usepkgonly) && !opts.getbinpkg && !opts.getbinpkgonly;
     let candidates = binhost.find_all_matching_opts(
         &action.cpv,
@@ -605,7 +811,7 @@ fn fetch_binpkg_only(
             }
         }
 
-        // Download from binrepo's configured `sync_uris` in exact order.
+        // Download from binrepo's configured `sync_uris` in exact order, keeping the bottom bar pinned.
         if local_pkg.is_none() {
             if local_only {
                 continue;
@@ -641,8 +847,20 @@ fn fetch_binpkg_only(
                     base.trim_end_matches('/'),
                     rel_path.trim_start_matches('/')
                 );
-                pb.set_message(format!("{} {}", t.fetching(), action.cpv));
-                let res = pb.suspend(|| fetch_url_to_file(&url, &target_path, &opts.download));
+                exec_ui.tracker.set(
+                    job_idx,
+                    &cpv_str,
+                    exec_ui.t.fetching_binpkg().to_owned(),
+                    exec_ui.overall_pb,
+                    exec_ui.t,
+                );
+                let res = fetch_url_to_file_in(
+                    &url,
+                    &target_path,
+                    &opts.download,
+                    exec_ui.multi,
+                    Some(exec_ui.overall_pb),
+                );
                 match res {
                     Ok(_) => {
                         local_pkg = Some(target_path.clone());
@@ -657,7 +875,14 @@ fn fetch_binpkg_only(
                         {
                             g.insert(h);
                         }
-                        log_pb(pb, opts.quiet, &format!("  ! binpkg {url}: {msg}"));
+                        emit_line(
+                            exec_ui.multi,
+                            opts.quiet,
+                            &format!(
+                                "  {} binpkg {url}: {msg}",
+                                style_err("[!]", Style::new().yellow().bold())
+                            ),
+                        );
                     }
                 }
             }
@@ -683,10 +908,14 @@ fn fetch_binpkg_only(
                     .as_deref()
                     .is_some_and(|e| !digests.md5.eq_ignore_ascii_case(e));
             if bad {
-                log_pb(
-                    pb,
+                emit_line(
+                    exec_ui.multi,
                     opts.quiet,
-                    &format!("  ! binpkg checksum mismatch: {}", pkg_path.display()),
+                    &format!(
+                        "  {} binpkg checksum mismatch: {}",
+                        style_err("[!]", Style::new().yellow().bold()),
+                        pkg_path.display()
+                    ),
                 );
                 let _ = fs::remove_file(&pkg_path);
                 continue;
@@ -701,21 +930,26 @@ fn fetch_binpkg_only(
             match verify_gpkg_signature(&pkg_path, &config.binpkg_gpg_dir()) {
                 SignatureStatus::Verified => {}
                 SignatureStatus::Invalid(msg) => {
-                    log_pb(
-                        pb,
+                    emit_line(
+                        exec_ui.multi,
                         opts.quiet,
-                        &format!("  ! binpkg GPG signature INVALID for {}: {msg}", record.cpv),
+                        &format!(
+                            "  {} binpkg GPG signature INVALID for {}: {msg}",
+                            style_err("[!]", Style::new().yellow().bold()),
+                            record.cpv
+                        ),
                     );
                     let _ = fs::remove_file(&pkg_path);
                     continue;
                 }
                 SignatureStatus::Unsigned => {
                     if force_sig {
-                        log_pb(
-                            pb,
+                        emit_line(
+                            exec_ui.multi,
                             opts.quiet,
                             &format!(
-                                "  ! binpkg {} is unsigned (getbinpkg-force-signature)",
+                                "  {} binpkg {} is unsigned (getbinpkg-force-signature)",
+                                style_err("[!]", Style::new().yellow().bold()),
                                 record.cpv
                             ),
                         );
@@ -724,10 +958,13 @@ fn fetch_binpkg_only(
                 }
                 SignatureStatus::KeyringUnavailable(msg) => {
                     if force_sig {
-                        log_pb(
-                            pb,
+                        emit_line(
+                            exec_ui.multi,
                             opts.quiet,
-                            &format!("  ! binpkg GPG keyring unavailable: {msg}"),
+                            &format!(
+                                "  {} binpkg GPG keyring unavailable: {msg}",
+                                style_err("[!]", Style::new().yellow().bold())
+                            ),
                         );
                         continue;
                     }
@@ -742,6 +979,7 @@ fn fetch_binpkg_only(
 
 #[allow(clippy::too_many_arguments)]
 fn try_install_binpkg(
+    job_idx: usize,
     action: &PlannedAction,
     record: &rmerge_repo::EbuildRecord,
     repo_root: &std::path::Path,
@@ -750,12 +988,18 @@ fn try_install_binpkg(
     dead_binhosts: &Mutex<FxHashSet<String>>,
     merge_vdb: &Mutex<Vdb>,
     opts: &ExecuteOptions,
-    pb: &ProgressBar,
-    t: Text,
+    exec_ui: &ExecUi<'_>,
 ) -> Result<Option<MergeNotices>, EngineError> {
-    let Some(local_pkg) =
-        fetch_binpkg_only(action, record, config, binhost, dead_binhosts, opts, pb, t)
-    else {
+    let Some(local_pkg) = fetch_binpkg_only(
+        job_idx,
+        action,
+        record,
+        config,
+        binhost,
+        dead_binhosts,
+        opts,
+        exec_ui,
+    ) else {
         return Ok(None);
     };
 
@@ -781,7 +1025,13 @@ fn try_install_binpkg(
         .and_then(|h| h.metadata.get("environment.bz2").cloned())
         .unwrap_or_default();
 
-    pb.set_message(format!("{} {}", t.merging(), action.cpv));
+    exec_ui.tracker.set(
+        job_idx,
+        &action.cpv.to_string(),
+        exec_ui.t.merging().to_owned(),
+        exec_ui.overall_pb,
+        exec_ui.t,
+    );
     let ebuild_path = record.ebuild_path(repo_root);
     let report = {
         let mut vdb_guard = merge_vdb.lock().expect("vdb mutex poisoned");

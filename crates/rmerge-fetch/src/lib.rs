@@ -11,7 +11,8 @@ use thiserror::Error;
 
 pub use download::{
     BinHostSyncReport, BinHostSyncStatus, DownloadOptions, expand_distfile_urls, fetch_distfiles,
-    fetch_url_to_file, glep75_prefix, sync_binhost_indexes,
+    fetch_distfiles_in, fetch_url_to_file, fetch_url_to_file_in, glep75_prefix,
+    sync_binhost_indexes,
 };
 pub use sync::{SyncOptions, SyncReport, sync_repositories};
 

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use compact_str::CompactString;
 use owo_colors::{OwoColorize, Stream, Style};
 use rmerge_config::PortageConfig;
+use rmerge_fetch::{BinHostSyncReport, BinHostSyncStatus};
 use rmerge_repo::{EbuildRecord, RepoIndex, Vdb};
 use rmerge_solver::{
     ActionKind, ConflictReport, DepcleanPlan, MergePlan, PlannedAction, SuggestionKind,
@@ -51,6 +52,84 @@ pub fn print_error(t: Text, msg: &str) {
         "{}: {msg}",
         styled_err(t.error_label(), Style::new().red().bold())
     );
+}
+
+/// Prints a unified success status line (`  [ok] ...`) to stdout.
+pub fn print_ok(msg: &str) {
+    out_line(&format!(
+        "  {} {msg}",
+        styled_out("[ok]", Style::new().green().bold())
+    ));
+}
+
+/// Prints a unified warning line (`  [!] ...`) to stderr.
+pub fn print_warn(msg: &str) {
+    eprintln!(
+        "  {} {msg}",
+        styled_err("[!]", Style::new().yellow().bold())
+    );
+}
+
+/// Prints a unified removal line (`  [-] ...`) to stdout.
+pub fn print_removed(item: &str, detail: Option<&str>) {
+    match detail {
+        Some(d) => out_line(&format!(
+            "  {} {} {}",
+            styled_out("[-]", Style::new().red().bold()),
+            styled_out(item, Style::new().bold()),
+            styled_out(&format!("({d})"), Style::new().dimmed())
+        )),
+        None => out_line(&format!(
+            "  {} {item}",
+            styled_out("[-]", Style::new().red().bold())
+        )),
+    }
+}
+
+/// Formats a byte size cleanly for human-readable status output.
+pub fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Prints unified bilingual status lines for remote binhost `Packages` index syncs.
+pub fn print_binhost_sync_reports(reports: &[BinHostSyncReport], t: Text) {
+    for r in reports {
+        match &r.status {
+            BinHostSyncStatus::Updated(bytes) => {
+                print_ok(&format!(
+                    "binhost {}: {} ({}) <- {}",
+                    styled_out(&r.repo, Style::new().bold()),
+                    t.binhost_updated(),
+                    format_human_bytes(*bytes),
+                    styled_out(&r.uri, Style::new().dimmed())
+                ));
+            }
+            BinHostSyncStatus::NotModified => {
+                print_ok(&format!(
+                    "binhost {}: {} {}",
+                    styled_out(&r.repo, Style::new().bold()),
+                    t.binhost_up_to_date(),
+                    styled_out(&format!("({})", r.uri), Style::new().dimmed())
+                ));
+            }
+            BinHostSyncStatus::Cached => {}
+            BinHostSyncStatus::Failed(err) => {
+                print_warn(&format!("binhost {} ({}): {err}", r.repo, r.uri));
+            }
+        }
+    }
 }
 
 /// Renders the resolved merge plan in a modern, aligned Portage-familiar format.

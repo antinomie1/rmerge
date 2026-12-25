@@ -106,7 +106,7 @@ pub fn sync_repositories(
                     };
                     eprintln!(
                         "  {} {} ({rev_note}{:.1}s)",
-                        "ok".if_supports_color(Stream::Stderr, |s| {
+                        "[ok]".if_supports_color(Stream::Stderr, |s| {
                             s.style(Style::new().green().bold())
                         }),
                         repo.name,

@@ -4,7 +4,7 @@ pub mod ipc;
 pub mod sandbox;
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -166,6 +166,25 @@ impl BuildDirs {
     }
 }
 
+/// Optional callbacks for live build phase transitions and stdout/stderr streaming.
+#[derive(Default)]
+pub struct BuildHooks<'h> {
+    /// Invoked immediately before each PMS phase starts (e.g. `src_unpack`, `src_compile`).
+    pub on_phase: Option<&'h (dyn Fn(EbuildPhase) + Sync)>,
+    /// Invoked for each line written to stdout/stderr during a phase when live streaming is enabled.
+    /// When `None`, child stdout/stderr redirect directly to `build.log` with zero pipe overhead.
+    pub on_output_line: Option<&'h (dyn Fn(&str) + Sync)>,
+}
+
+impl std::fmt::Debug for BuildHooks<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuildHooks")
+            .field("on_phase", &self.on_phase.is_some())
+            .field("on_output_line", &self.on_output_line.is_some())
+            .finish()
+    }
+}
+
 /// Executes ebuild phases cleanly via `/bin/bash` with Unix socket IPC and optional Linux sandbox.
 #[derive(Debug)]
 pub struct EbuildRunner<'a> {
@@ -197,6 +216,27 @@ impl<'a> EbuildRunner<'a> {
         eff_use: &EffectiveUse,
         distfiles: &[String],
         run_tests: bool,
+    ) -> Result<(BuildDirs, Vec<u8>), EbuildError> {
+        self.build_package_with_hooks(
+            record,
+            repo_root,
+            eff_use,
+            distfiles,
+            run_tests,
+            &BuildHooks::default(),
+        )
+    }
+
+    /// Runs a sequence of build phases (`src_unpack` .. `src_install`) with optional live phase
+    /// and stdout/stderr streaming hooks.
+    pub fn build_package_with_hooks(
+        &self,
+        record: &EbuildRecord,
+        repo_root: &Path,
+        eff_use: &EffectiveUse,
+        distfiles: &[String],
+        run_tests: bool,
+        hooks: &BuildHooks<'_>,
     ) -> Result<(BuildDirs, Vec<u8>), EbuildError> {
         let ebuild_path = record.ebuild_path(repo_root);
         if !ebuild_path.is_file() {
@@ -239,7 +279,7 @@ impl<'a> EbuildRunner<'a> {
         phases.push(EbuildPhase::Install);
 
         for phase in phases {
-            self.run_single_phase(
+            self.run_single_phase_with_hooks(
                 record,
                 &ebuild_path,
                 &shim_path,
@@ -248,6 +288,7 @@ impl<'a> EbuildRunner<'a> {
                 eff_use,
                 distfiles,
                 phase,
+                hooks,
             )?;
         }
 
@@ -274,7 +315,37 @@ impl<'a> EbuildRunner<'a> {
         distfiles: &[String],
         phase: EbuildPhase,
     ) -> Result<(), EbuildError> {
-        let log_file = File::options()
+        self.run_single_phase_with_hooks(
+            record,
+            ebuild_path,
+            shim_path,
+            dirs,
+            eclass_dirs,
+            eff_use,
+            distfiles,
+            phase,
+            &BuildHooks::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_single_phase_with_hooks(
+        &self,
+        record: &EbuildRecord,
+        ebuild_path: &Path,
+        shim_path: &Path,
+        dirs: &BuildDirs,
+        eclass_dirs: &[PathBuf],
+        eff_use: &EffectiveUse,
+        distfiles: &[String],
+        phase: EbuildPhase,
+        hooks: &BuildHooks<'_>,
+    ) -> Result<(), EbuildError> {
+        if let Some(on_phase) = hooks.on_phase {
+            on_phase(phase);
+        }
+
+        let mut log_file = File::options()
             .create(true)
             .append(true)
             .open(dirs.build_log_path())
@@ -282,10 +353,6 @@ impl<'a> EbuildRunner<'a> {
                 path: dirs.build_log_path(),
                 source,
             })?;
-        let log_err = log_file.try_clone().map_err(|source| EbuildError::Io {
-            path: dirs.build_log_path(),
-            source,
-        })?;
 
         let bash_cmd = format!(
             "source '{}' && rmerge_run_phase '{}' '{}'",
@@ -399,15 +466,70 @@ impl<'a> EbuildRunner<'a> {
                     .join(record.cpv.category.as_str()),
             );
 
-        cmd.current_dir(&dirs.work)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err));
+        cmd.current_dir(&dirs.work).stdin(Stdio::null());
 
-        let status = cmd.status().map_err(|source| EbuildError::Io {
-            path: PathBuf::from("/bin/bash"),
-            source,
-        })?;
+        let status = if let Some(on_line) = hooks.on_output_line {
+            let (reader, writer) = std::io::pipe().map_err(|source| EbuildError::Io {
+                path: dirs.build_log_path(),
+                source,
+            })?;
+            let writer_err = writer.try_clone().map_err(|source| EbuildError::Io {
+                path: dirs.build_log_path(),
+                source,
+            })?;
+            cmd.stdout(Stdio::from(writer))
+                .stderr(Stdio::from(writer_err));
+
+            let mut child = cmd.spawn().map_err(|source| EbuildError::Io {
+                path: PathBuf::from("/bin/bash"),
+                source,
+            })?;
+            // Drop parent copies of the pipe write ends immediately so EOF triggers cleanly on exit.
+            drop(cmd);
+
+            let wait_res = std::thread::scope(|scope| {
+                let tee_handle = scope.spawn(move || {
+                    let mut buf_reader = BufReader::new(reader);
+                    let mut raw_line = Vec::with_capacity(256);
+                    while let Ok(n) = buf_reader.read_until(b'\n', &mut raw_line) {
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = log_file.write_all(&raw_line);
+                        let text = String::from_utf8_lossy(&raw_line);
+                        let trimmed = text.trim_end_matches(['\r', '\n']);
+                        // Collapse carriage-return progress overwrites cleanly so terminal bars stay intact.
+                        let display = trimmed
+                            .rsplit('\r')
+                            .find(|seg| !seg.is_empty())
+                            .unwrap_or(trimmed);
+                        on_line(display);
+                        raw_line.clear();
+                    }
+                    let _ = log_file.flush();
+                });
+
+                let st = child.wait().map_err(|source| EbuildError::Io {
+                    path: PathBuf::from("/bin/bash"),
+                    source,
+                });
+                let _ = tee_handle.join();
+                st
+            });
+            wait_res?
+        } else {
+            let log_err = log_file.try_clone().map_err(|source| EbuildError::Io {
+                path: dirs.build_log_path(),
+                source,
+            })?;
+            cmd.stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err));
+
+            cmd.status().map_err(|source| EbuildError::Io {
+                path: PathBuf::from("/bin/bash"),
+                source,
+            })?
+        };
 
         if !status.success() {
             let log_path = dirs.build_log_path();

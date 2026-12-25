@@ -507,3 +507,192 @@ fn cli_remote_binhost_sync_304_getbinpkgonly_and_location_cache() {
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
 }
+
+#[test]
+fn cli_live_build_streaming_vs_quiet_build_and_parallel_modes() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("var/db/repos/streamrepo");
+
+    write_file(
+        &root.join("etc/portage/repos.conf/streamrepo.conf"),
+        &format!(
+            "[DEFAULT]\nmain-repo = streamrepo\n\n[streamrepo]\nlocation = {}\n",
+            repo.display()
+        ),
+    );
+    write_file(
+        &root.join("etc/portage/make.conf"),
+        &format!(
+            "ACCEPT_KEYWORDS=\"amd64\"\nFEATURES=\"keepwork\"\nPORTAGE_TMPDIR=\"{}\"\nDISTDIR=\"{}\"\nPKGDIR=\"{}\"\n",
+            root.join("var/tmp").display(),
+            root.join("var/cache/distfiles").display(),
+            root.join("var/cache/binpkgs").display(),
+        ),
+    );
+    write_file(
+        &repo.join("metadata/md5-cache/app-misc/streamdemo-1.0"),
+        "EAPI=8\nSLOT=0\nDESCRIPTION=Build output streaming test\nKEYWORDS=amd64\n",
+    );
+    write_file(
+        &repo.join("app-misc/streamdemo/streamdemo-1.0.ebuild"),
+        r#"EAPI=8
+DESCRIPTION="Build output streaming test"
+SLOT="0"
+KEYWORDS="amd64"
+
+src_unpack() {
+    mkdir -p "${S}"
+}
+
+src_compile() {
+    echo "COMPILE_STDOUT_MARKER_42"
+    echo "COMPILE_STDERR_MARKER_99" >&2
+    printf '#!/bin/sh\necho hi\n' > "${S}/streamdemo"
+}
+
+src_install() {
+    dobin "${S}/streamdemo"
+}
+"#,
+    );
+
+    let build_log = root.join("var/tmp/portage/app-misc/streamdemo-1.0/temp/build.log");
+    let root_str = root.to_string_lossy().into_owned();
+
+    // 1. Default sequential non-quiet build: streams compiler stdout+stderr + phase banner + [ok]
+    let seq = Command::new(rmerge_bin())
+        .args([
+            "--lang",
+            "zh",
+            "--root",
+            &root_str,
+            "--config-root",
+            &root_str,
+            "-1",
+            "app-misc/streamdemo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        seq.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&seq.stderr)
+    );
+    let seq_err = String::from_utf8_lossy(&seq.stderr);
+    assert!(
+        seq_err.contains(">>> app-misc/streamdemo-1.0 :: src_compile"),
+        "missing phase banner in stderr:\n{seq_err}"
+    );
+    assert!(
+        seq_err.contains("COMPILE_STDOUT_MARKER_42"),
+        "missing stdout compiler line in stderr:\n{seq_err}"
+    );
+    assert!(
+        seq_err.contains("COMPILE_STDERR_MARKER_99"),
+        "missing stderr compiler line in stderr:\n{seq_err}"
+    );
+    assert!(
+        seq_err.contains("[ok] [src] app-misc/streamdemo-1.0"),
+        "missing unified [ok] line in stderr:\n{seq_err}"
+    );
+    let log_text = fs::read_to_string(&build_log).unwrap();
+    assert!(log_text.contains("COMPILE_STDOUT_MARKER_42"));
+    assert!(log_text.contains("COMPILE_STDERR_MARKER_99"));
+
+    // 2. `--quiet-build=y`: suppresses compiler output & phase banners, keeps [ok] & build.log
+    let _ = fs::remove_file(&build_log);
+    let qb = Command::new(rmerge_bin())
+        .args([
+            "--lang",
+            "en",
+            "--root",
+            &root_str,
+            "--config-root",
+            &root_str,
+            "-1",
+            "--quiet-build=y",
+            "app-misc/streamdemo",
+        ])
+        .output()
+        .unwrap();
+    assert!(qb.status.success());
+    let qb_err = String::from_utf8_lossy(&qb.stderr);
+    assert!(
+        !qb_err.contains("COMPILE_STDOUT_MARKER_42"),
+        "compiler output leaked under --quiet-build=y:\n{qb_err}"
+    );
+    assert!(
+        !qb_err.contains(">>> app-misc/streamdemo-1.0"),
+        "phase banner leaked under --quiet-build=y:\n{qb_err}"
+    );
+    assert!(
+        qb_err.contains("[ok] [src] app-misc/streamdemo-1.0"),
+        "expected [ok] summary under --quiet-build=y:\n{qb_err}"
+    );
+    assert!(
+        fs::read_to_string(&build_log)
+            .unwrap()
+            .contains("COMPILE_STDOUT_MARKER_42")
+    );
+
+    // 3. Parallel `-j2`: suppresses compiler output & phase banners, keeps [ok] & build.log
+    let _ = fs::remove_file(&build_log);
+    let par = Command::new(rmerge_bin())
+        .args([
+            "--lang",
+            "en",
+            "--root",
+            &root_str,
+            "--config-root",
+            &root_str,
+            "-1",
+            "-j2",
+            "app-misc/streamdemo",
+        ])
+        .output()
+        .unwrap();
+    assert!(par.status.success());
+    let par_err = String::from_utf8_lossy(&par.stderr);
+    assert!(
+        !par_err.contains("COMPILE_STDOUT_MARKER_42"),
+        "compiler output leaked under -j2:\n{par_err}"
+    );
+    assert!(
+        par_err.contains("[ok] [src] app-misc/streamdemo-1.0"),
+        "expected [ok] summary under -j2:\n{par_err}"
+    );
+    assert!(
+        fs::read_to_string(&build_log)
+            .unwrap()
+            .contains("COMPILE_STDOUT_MARKER_42")
+    );
+
+    // 4. Full quiet `-q`: suppresses all build/status stderr output while still recording build.log
+    let _ = fs::remove_file(&build_log);
+    let quiet = Command::new(rmerge_bin())
+        .args([
+            "--lang",
+            "en",
+            "--root",
+            &root_str,
+            "--config-root",
+            &root_str,
+            "-1",
+            "-q",
+            "app-misc/streamdemo",
+        ])
+        .output()
+        .unwrap();
+    assert!(quiet.status.success());
+    let quiet_stderr = String::from_utf8_lossy(&quiet.stderr);
+    assert!(
+        quiet_stderr.trim().is_empty(),
+        "expected silent stderr under -q, got:\n{quiet_stderr}"
+    );
+    assert!(
+        fs::read_to_string(&build_log)
+            .unwrap()
+            .contains("COMPILE_STDOUT_MARKER_42")
+    );
+}

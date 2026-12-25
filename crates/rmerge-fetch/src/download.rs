@@ -164,12 +164,81 @@ fn push_unique(vec: &mut Vec<String>, item: String) {
     }
 }
 
+fn attach_bar(
+    multi: &MultiProgress,
+    anchor: Option<&ProgressBar>,
+    bar: ProgressBar,
+) -> ProgressBar {
+    match anchor {
+        Some(bottom) => multi.insert_before(bottom, bar),
+        None => multi.add(bar),
+    }
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn finish_byte_bar(
+    pb: &ProgressBar,
+    multi: &MultiProgress,
+    anchor: Option<&ProgressBar>,
+    show: bool,
+    label: &str,
+    total_bytes: u64,
+) {
+    if anchor.is_some() {
+        pb.finish_and_clear();
+        emit_status(
+            multi,
+            show,
+            &format!(
+                "  {} {label} ({})",
+                "[ok]".if_supports_color(Stream::Stderr, |s| {
+                    s.style(Style::new().green().bold())
+                }),
+                format_human_bytes(total_bytes)
+            ),
+        );
+    } else {
+        pb.finish();
+    }
+}
+
 /// Downloads and verifies a batch of distfiles in parallel into `${DISTDIR}` with mirror fallback,
 /// GLEP 75 layout support, live URL output, and multi-threaded HTTP Range progress bars.
 pub fn fetch_distfiles(
     tasks: &[DistfileTask],
     config: &PortageConfig,
     opts: &DownloadOptions,
+) -> Result<Vec<PathBuf>, FetchError> {
+    let multi = MultiProgress::new();
+    if !opts.show_progress {
+        multi.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+    fetch_distfiles_in(tasks, config, opts, &multi, None)
+}
+
+/// Downloads and verifies distfiles into `${DISTDIR}`, rendering live progress bars inside an
+/// existing `MultiProgress` container (above `anchor` when provided so a bottom bar stays pinned).
+pub fn fetch_distfiles_in(
+    tasks: &[DistfileTask],
+    config: &PortageConfig,
+    opts: &DownloadOptions,
+    multi: &MultiProgress,
+    anchor: Option<&ProgressBar>,
 ) -> Result<Vec<PathBuf>, FetchError> {
     if tasks.is_empty() {
         return Ok(Vec::new());
@@ -178,11 +247,6 @@ pub fn fetch_distfiles(
         path: config.distdir.clone(),
         source,
     })?;
-
-    let multi = MultiProgress::new();
-    if !opts.show_progress {
-        multi.set_draw_target(indicatif::ProgressDrawTarget::hidden());
-    }
 
     let dead_hosts: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
     let pool = rayon::ThreadPoolBuilder::new()
@@ -196,7 +260,7 @@ pub fn fetch_distfiles(
     pool.install(|| {
         tasks
             .par_iter()
-            .map(|task| fetch_one(task, config, opts, &multi, &dead_hosts))
+            .map(|task| fetch_one(task, config, opts, multi, anchor, &dead_hosts))
             .collect()
     })
 }
@@ -208,15 +272,27 @@ pub fn fetch_url_to_file(
     dest: &Path,
     opts: &DownloadOptions,
 ) -> Result<u64, FetchError> {
+    let multi = MultiProgress::new();
+    if !opts.show_progress {
+        multi.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+    fetch_url_to_file_in(url, dest, opts, &multi, None)
+}
+
+/// Downloads a single URL to `dest`, rendering its byte progress bar inside an existing
+/// `MultiProgress` (inserted above `anchor` when provided so a bottom status bar stays pinned).
+pub fn fetch_url_to_file_in(
+    url: &str,
+    dest: &Path,
+    opts: &DownloadOptions,
+    multi: &MultiProgress,
+    anchor: Option<&ProgressBar>,
+) -> Result<u64, FetchError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|source| FetchError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
-    }
-    let multi = MultiProgress::new();
-    if !opts.show_progress {
-        multi.set_draw_target(indicatif::ProgressDrawTarget::hidden());
     }
     let label = dest
         .file_name()
@@ -225,12 +301,21 @@ pub fn fetch_url_to_file(
     let part = dest.with_extension("rmerge_part");
     let agent = build_http_agent(opts.timeout_secs);
     let probe_agent = build_probe_agent(opts.timeout_secs);
-    let downloaded =
-        download_best_strategy(&agent, &probe_agent, url, &part, label, opts, &multi, None)
-            .map_err(|e| FetchError::DownloadFailed {
-                filename: dest.display().to_string(),
-                reason: e.into_message(),
-            })?;
+    let downloaded = download_best_strategy(
+        &agent,
+        &probe_agent,
+        url,
+        &part,
+        label,
+        opts,
+        multi,
+        anchor,
+        None,
+    )
+    .map_err(|e| FetchError::DownloadFailed {
+        filename: dest.display().to_string(),
+        reason: e.into_message(),
+    })?;
     fs::rename(&part, dest).map_err(|source| FetchError::Io {
         path: dest.to_path_buf(),
         source,
@@ -355,7 +440,7 @@ pub fn sync_binhost_indexes(
                 let probe = build_probe_agent(opts.timeout_secs);
                 let label = format!("{}/Packages", repo.name);
                 match download_best_strategy(
-                    &agent, &probe, &pkg_url, &part, &label, opts, &multi, None,
+                    &agent, &probe, &pkg_url, &part, &label, opts, &multi, None, None,
                 ) {
                     Ok(bytes) => {
                         if let Err(e) = fs::rename(&part, &dest) {
@@ -436,6 +521,7 @@ fn fetch_one(
     config: &PortageConfig,
     opts: &DownloadOptions,
     multi: &MultiProgress,
+    anchor: Option<&ProgressBar>,
     dead_hosts: &Mutex<HashSet<String>>,
 ) -> Result<PathBuf, FetchError> {
     let distdir = &config.distdir;
@@ -465,7 +551,7 @@ fn fetch_one(
     let mut last_err = String::from("no candidate URLs");
 
     let probe_bar = if opts.show_progress && !multi.is_hidden() {
-        let b = multi.add(ProgressBar::new_spinner());
+        let b = attach_bar(multi, anchor, ProgressBar::new_spinner());
         b.set_style(
             ProgressStyle::with_template("  {spinner:.cyan} {msg}")
                 .unwrap_or_else(|_| ProgressStyle::default_spinner()),
@@ -496,6 +582,7 @@ fn fetch_one(
             &task.filename,
             opts,
             multi,
+            anchor,
             probe_bar.as_ref(),
         ) {
             Ok(_) => {
@@ -519,7 +606,7 @@ fn fetch_one(
                                 opts.show_progress,
                                 &format!(
                                     "  {} checksum mismatch on {url}, trying next mirror...",
-                                    "!".if_supports_color(Stream::Stderr, |s| {
+                                    "[!]".if_supports_color(Stream::Stderr, |s| {
                                         s.style(Style::new().yellow().bold())
                                     })
                                 ),
@@ -552,8 +639,8 @@ fn fetch_one(
                     opts.show_progress,
                     &format!(
                         "  {} {url}: {e}",
-                        "!".if_supports_color(Stream::Stderr, |s| {
-                            s.style(Style::new().yellow())
+                        "[!]".if_supports_color(Stream::Stderr, |s| {
+                            s.style(Style::new().yellow().bold())
                         })
                     ),
                 );
@@ -590,6 +677,7 @@ fn download_best_strategy(
     label: &str,
     opts: &DownloadOptions,
     multi: &MultiProgress,
+    anchor: Option<&ProgressBar>,
     probe_bar: Option<&ProgressBar>,
 ) -> Result<u64, AttemptError> {
     if opts.threads_per_file > 1 {
@@ -609,7 +697,7 @@ fn download_best_strategy(
                         opts.threads_per_file
                     ),
                 );
-                match download_segmented(url, part_path, total_len, label, opts, multi) {
+                match download_segmented(url, part_path, total_len, label, opts, multi, anchor) {
                     Ok(()) => return Ok(total_len),
                     Err(e) => {
                         emit_status(
@@ -617,8 +705,8 @@ fn download_best_strategy(
                             opts.show_progress,
                             &format!(
                                 "  {} segmented download failed ({e}), falling back to single stream...",
-                                "!".if_supports_color(Stream::Stderr, |s| {
-                                    s.style(Style::new().yellow())
+                                "[!]".if_supports_color(Stream::Stderr, |s| {
+                                    s.style(Style::new().yellow().bold())
                                 })
                             ),
                         );
@@ -634,7 +722,7 @@ fn download_best_strategy(
             }
         }
     }
-    download_single_stream(agent, url, part_path, label, opts, multi, probe_bar)
+    download_single_stream(agent, url, part_path, label, opts, multi, anchor, probe_bar)
 }
 
 fn probe_range_support(probe_agent: &Agent, url: &str, threshold: u64) -> ProbeResult {
@@ -670,6 +758,7 @@ fn probe_range_support(probe_agent: &Agent, url: &str, threshold: u64) -> ProbeR
 
 fn make_byte_bar(
     multi: &MultiProgress,
+    anchor: Option<&ProgressBar>,
     total: Option<u64>,
     label: &str,
     show: bool,
@@ -678,7 +767,7 @@ fn make_byte_bar(
         return ProgressBar::hidden();
     }
     let pb = if let Some(len) = total {
-        let b = multi.add(ProgressBar::new(len));
+        let b = attach_bar(multi, anchor, ProgressBar::new(len));
         b.set_style(
             ProgressStyle::with_template(
                 "  [{bar:26.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}",
@@ -688,7 +777,7 @@ fn make_byte_bar(
         );
         b
     } else {
-        let b = multi.add(ProgressBar::new_spinner());
+        let b = attach_bar(multi, anchor, ProgressBar::new_spinner());
         b.set_style(
             ProgressStyle::with_template("  [{spinner:.cyan}] {bytes} ({bytes_per_sec}) {msg}")
                 .unwrap_or_else(|_| ProgressStyle::default_spinner()),
@@ -708,6 +797,7 @@ fn download_segmented(
     label: &str,
     opts: &DownloadOptions,
     multi: &MultiProgress,
+    anchor: Option<&ProgressBar>,
 ) -> Result<(), String> {
     let threads = opts.threads_per_file.max(2) as u64;
     let chunk_size = total_len.div_ceil(threads);
@@ -729,7 +819,7 @@ fn download_segmented(
     let shared_file = Arc::new(file);
     let written_total = Arc::new(AtomicU64::new(0));
     let timeout_secs = opts.timeout_secs;
-    let pb = make_byte_bar(multi, Some(total_len), label, opts.show_progress);
+    let pb = make_byte_bar(multi, anchor, Some(total_len), label, opts.show_progress);
 
     let result: Result<(), String> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranges.len());
@@ -802,10 +892,11 @@ fn download_segmented(
         let _ = fs::remove_file(part_path);
         return Err("segmented download byte count mismatch".to_owned());
     }
-    pb.finish();
+    finish_byte_bar(&pb, multi, anchor, opts.show_progress, label, total_len);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_single_stream(
     agent: &Agent,
     url: &str,
@@ -813,6 +904,7 @@ fn download_single_stream(
     label: &str,
     opts: &DownloadOptions,
     multi: &MultiProgress,
+    anchor: Option<&ProgressBar>,
     probe_bar: Option<&ProgressBar>,
 ) -> Result<u64, AttemptError> {
     let existing_len = fs::metadata(part_path).map_or(0, |m| m.len());
@@ -855,7 +947,7 @@ fn download_single_stream(
         File::create(part_path).map_err(|e| AttemptError::Transfer(e.to_string()))?
     };
 
-    let pb = make_byte_bar(multi, total, label, opts.show_progress);
+    let pb = make_byte_bar(multi, anchor, total, label, opts.show_progress);
     if append {
         pb.set_position(existing_len);
     }
@@ -880,12 +972,13 @@ fn download_single_stream(
     }
     file.flush()
         .map_err(|e| AttemptError::Transfer(e.to_string()))?;
-    pb.finish();
-    Ok(if append {
+    let final_bytes = if append {
         existing_len + copied
     } else {
         copied
-    })
+    };
+    finish_byte_bar(&pb, multi, anchor, opts.show_progress, label, final_bytes);
+    Ok(final_bytes)
 }
 
 #[cfg(test)]

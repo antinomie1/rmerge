@@ -377,7 +377,7 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
             ..DownloadOptions::default()
         };
         let reports = sync_binhost_indexes(&config, &dl_opts, false);
-        print_binhost_sync_reports(&reports);
+        ui::print_binhost_sync_reports(&reports, t);
         return Ok(ExitCode::SUCCESS);
     }
     if cli.info {
@@ -471,7 +471,7 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         if !cli.quiet {
             for r in &reports {
                 if let BinHostSyncStatus::Failed(err) = &r.status {
-                    eprintln!("  ! binhost {} ({}): {err}", r.repo, r.uri);
+                    ui::print_warn(&format!("binhost {} ({}): {err}", r.repo, r.uri));
                 }
             }
         }
@@ -573,7 +573,8 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         buildpkgonly: cli.buildpkgonly,
         keep_going: effective_keep_going,
         run_tests: config.has_feature("test"),
-        quiet: cli.quiet || effective_quiet_build,
+        quiet: cli.quiet,
+        quiet_build: cli.quiet || effective_quiet_build,
         keep_work: config.has_feature("keepwork"),
     };
     execute_plan(&plan, &targets, &config, &index, &mut vdb, &exec_opts, t)
@@ -664,7 +665,7 @@ fn run_sync(
         };
         let bin_reports = sync_binhost_indexes(config, &dl_opts, false);
         if !quiet {
-            print_binhost_sync_reports(&bin_reports);
+            ui::print_binhost_sync_reports(&bin_reports, t);
         }
     }
     let t0 = Instant::now();
@@ -674,43 +675,19 @@ fn run_sync(
         .map(|r| format!("{} ({:.0}ms)", r.repo, r.elapsed_ms))
         .collect::<Vec<_>>()
         .join(", ");
-    println!(
-        "\n{}: {} ({} ebuilds, {:.1}ms)",
-        t.sync_done(),
-        summary,
-        idx.len(),
-        t0.elapsed().as_secs_f64() * 1000.0
-    );
+    println!();
+    ui::print_ok(&t.format_sync_summary(&summary, idx.len(), t0.elapsed().as_secs_f64() * 1000.0));
     Ok(ExitCode::SUCCESS)
-}
-
-fn print_binhost_sync_reports(reports: &[rmerge_fetch::BinHostSyncReport]) {
-    for r in reports {
-        match &r.status {
-            BinHostSyncStatus::Updated(bytes) => {
-                println!("  binhost {}: updated ({bytes} bytes) <- {}", r.repo, r.uri);
-            }
-            BinHostSyncStatus::NotModified => {
-                println!("  binhost {}: up to date ({})", r.repo, r.uri);
-            }
-            BinHostSyncStatus::Cached => {}
-            BinHostSyncStatus::Failed(err) => {
-                eprintln!("  ! binhost {} ({}): {err}", r.repo, r.uri);
-            }
-        }
-    }
 }
 
 fn run_cache_rebuild(config: &PortageConfig, t: Text) -> Result<ExitCode, String> {
     let t0 = Instant::now();
     let idx = RepoIndex::rebuild(config).map_err(|e| e.to_string())?;
-    println!(
-        "{}: {} ebuilds ({} packages) in {:.1}ms",
-        t.cache_rebuilt(),
+    ui::print_ok(&t.format_cache_rebuilt(
         idx.len(),
         idx.package_count(),
-        t0.elapsed().as_secs_f64() * 1000.0
-    );
+        t0.elapsed().as_secs_f64() * 1000.0,
+    ));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -794,7 +771,8 @@ fn run_depclean(
     for cpv in &plan.removable {
         if let Some(pkg) = vdb.get_cpv(cpv).cloned() {
             let report = unmerge_package(&pkg, config, &vdb).map_err(|e| e.to_string())?;
-            println!("  [-] {} ({} files)", report.cpv, report.removed_files);
+            let files = t.format_removed_files(report.removed_files);
+            ui::print_removed(&report.cpv.to_string(), Some(&files));
             // Refresh in-memory VDB immediately so subsequent unmerges in the same depclean
             // batch do not falsely preserve shared libraries of already-removed dependents.
             vdb.packages.retain(|p| p.cpv != *cpv);
@@ -847,7 +825,7 @@ fn run_deselect(
     }
     ui::print_section(t.pick("Deselecting from @world", "从 @world 移除记录"));
     for k in &to_deselect {
-        println!("  [-] {k}");
+        ui::print_removed(k, None);
     }
     if pretend {
         return Ok(ExitCode::SUCCESS);
@@ -884,7 +862,7 @@ fn run_unmerge(
     }
     ui::print_section(t.unmerge_header());
     for cpv in &to_remove {
-        println!("  [-] {cpv}");
+        ui::print_removed(&cpv.to_string(), None);
     }
     if cli.pretend {
         return Ok(ExitCode::SUCCESS);
@@ -903,7 +881,8 @@ fn run_unmerge(
     for cpv in &to_remove {
         if let Some(pkg) = vdb.get_cpv(cpv).cloned() {
             let report = unmerge_package(&pkg, config, &vdb).map_err(|e| e.to_string())?;
-            println!("  [-] {} ({} files)", report.cpv, report.removed_files);
+            let files = t.format_removed_files(report.removed_files);
+            ui::print_removed(&report.cpv.to_string(), Some(&files));
             vdb.packages.retain(|p| p.cpv != *cpv);
             if deselect && world.remove(&cpv.key()) {
                 world_changed = true;
