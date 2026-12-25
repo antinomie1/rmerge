@@ -2,15 +2,12 @@
 
 [English](README.md)
 
-基于 Rust 2024 与 BSD 2-Clause 协议实现的轻量、高性能、兼容 Portage 的 Gentoo 包管理器。
+基于 Rust 实现的轻量、高性能、兼容 Portage 的 Gentoo 包管理器。
 
 ## 核心特性
 
-- **内存安全**：全工作区强制 `#![forbid(unsafe_code)]`。
 - **极致性能**：`rayon` 并行扫描 `md5-cache`、`rkyv` 二进制索引缓存、基于 `astral-pubgrub` 的密集 `u32` 索引空间求解、Unix Socket 低开销 ebuild IPC、并行 MD5/ELF 后处理。
 - **Portage 无缝互通**：原生兼容 `/etc/portage`、`/var/db/pkg`（VDB）、`/var/lib/portage/world`、`CONFIG_PROTECT`（`._cfgNNNN_`）、`NEEDED.ELF.2`/`PROVIDES`/`REQUIRES` 以及 GLEP 78 GPKG / 传统 XPAK 二进制包，可与 `emerge` 自由互切。
-- **净室 BSD-2-Clause**：严格依据 PMS（EAPI 0–9）与 Gentoo GLEP 规范独立实现；通过进程边界调用宿主 `/bin/bash`，不链接 GPL 组件。
-- **双语终端交互**：内置简体中文与英语（自动识别 `LC_ALL`/`LANG`，支持 `--lang zh|en`）。
 
 ## 工作区模块
 

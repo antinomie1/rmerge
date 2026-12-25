@@ -67,3 +67,49 @@ fi
     assert!(v2.meta.iuse.iter().any(|f| f == "debug"));
     assert!(v2.meta.iuse.iter().any(|f| f == "+cli"));
 }
+
+#[test]
+fn uncached_overlay_evaluates_ver_rs_ver_cut_export_functions_and_defined_phases() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let overlay = root.join("var/db/repos/custom");
+
+    write(
+        &root.join("etc/portage/repos.conf/custom.conf"),
+        &format!(
+            "[DEFAULT]\nmain-repo = custom\n\n[custom]\nlocation = {}\n",
+            overlay.display()
+        ),
+    );
+    write(
+        &overlay.join("eclass/mini-gnome.eclass"),
+        r#"GNOME_REL="$(ver_cut 1-2)"
+GNOME_PV="$(ver_rs 1- .)"
+SRC_URI="https://example.org/${PN}/${GNOME_REL}/${PN}-${GNOME_PV}.tar.xz"
+mini-gnome_pkg_postinst() { :; }
+EXPORT_FUNCTIONS pkg_postinst
+"#,
+    );
+    write(
+        &overlay.join("x11-libs/sample/sample-0.8.9.ebuild"),
+        r#"EAPI=8
+inherit mini-gnome
+DESCRIPTION="PMS overlay metadata test"
+SLOT="0"
+KEYWORDS="amd64"
+src_configure() { :; }
+"#,
+    );
+
+    let cfg = PortageConfig::load(PortagePaths::new(root, root)).unwrap();
+    let idx = RepoIndex::rebuild(&cfg).unwrap();
+    let rec = idx.versions_for("x11-libs/sample").next().unwrap();
+
+    assert_eq!(
+        rec.meta.src_uri,
+        "https://example.org/sample/0.8/sample-0.8.9.tar.xz"
+    );
+    assert!(rec.meta.defined_phases.iter().any(|p| p == "configure"));
+    assert!(rec.meta.defined_phases.iter().any(|p| p == "postinst"));
+    assert!(rec.meta.inherit.iter().any(|e| e == "mini-gnome"));
+}

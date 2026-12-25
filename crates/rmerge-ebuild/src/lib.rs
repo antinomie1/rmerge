@@ -4,15 +4,18 @@ pub mod ipc;
 pub mod sandbox;
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use bzip2::Compression;
+use bzip2::read::BzDecoder;
 use bzip2::write::BzEncoder;
+use compact_str::CompactString;
 use rmerge_config::{EffectiveUse, PortageConfig};
-use rmerge_pms::Cpv;
-use rmerge_repo::{EbuildRecord, Vdb};
+use rmerge_pms::dep::{flatten_active_items, parse_token_expr};
+use rmerge_pms::{Cpv, Eapi};
+use rmerge_repo::{EbuildRecord, InstalledPkg, Vdb};
 use thiserror::Error;
 
 pub use ipc::{IpcClient, IpcServer};
@@ -82,6 +85,23 @@ impl EbuildPhase {
         }
     }
 
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Pretend => "pretend",
+            Self::Setup => "setup",
+            Self::Unpack => "unpack",
+            Self::Prepare => "prepare",
+            Self::Configure => "configure",
+            Self::Compile => "compile",
+            Self::Test => "test",
+            Self::Install => "install",
+            Self::Preinst => "preinst",
+            Self::Postinst => "postinst",
+            Self::Prerm => "prerm",
+            Self::Postrm => "postrm",
+        }
+    }
+
     pub const fn is_network_isolated(self) -> bool {
         matches!(
             self,
@@ -107,6 +127,89 @@ impl EbuildPhase {
     }
 }
 
+/// Returns true if `phase` may be defined by the package according to `DEFINED_PHASES`.
+/// Empty `DEFINED_PHASES` or `"*"` means unknown (assume potentially defined); `"-"` means none.
+pub fn phase_may_be_defined(defined_phases: &[CompactString], phase: EbuildPhase) -> bool {
+    if defined_phases.is_empty() {
+        return true;
+    }
+    if defined_phases.iter().any(|p| p == "-") {
+        return false;
+    }
+    if defined_phases.iter().any(|p| p == "*") {
+        return true;
+    }
+    let short = phase.short_name();
+    defined_phases.iter().any(|p| p == short)
+}
+
+/// Formats a PMS Section 11.1 path variable (`D`, `ED`, `ROOT`, `EROOT`, `SYSROOT`, `ESYSROOT`, `BROOT`):
+/// - EAPI 0-6: MUST end with a trailing `/` (`/` -> `"/"`, `/tmp/img` -> `"/tmp/img/"`).
+/// - EAPI 7-9: MUST NOT end with a trailing `/` (`/` -> `""` for root vars, `/tmp/img` -> `"/tmp/img"`).
+fn format_pms_path(path: &Path, eapi: Eapi, is_root_var: bool) -> String {
+    let raw = path.display().to_string();
+    let trimmed = raw.trim_end_matches('/');
+    if eapi.as_u8() >= 7 {
+        if is_root_var && trimmed.is_empty() {
+            String::new()
+        } else if trimmed.is_empty() {
+            "/".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    } else if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+/// Evaluates whether a token (e.g. `test`, `network-sandbox`, `sandbox`) is active in a
+/// USE-conditional PMS token expression (`RESTRICT` or `PROPERTIES`).
+fn has_active_token(expr: &str, token: &str, eff_use: &EffectiveUse) -> bool {
+    if expr.trim().is_empty() {
+        return false;
+    }
+    if let Ok(ast) = parse_token_expr(expr) {
+        let mut active = Vec::new();
+        flatten_active_items(&ast, |f| eff_use.is_enabled(f), &mut active);
+        return active.iter().any(|t| t.as_str() == token);
+    }
+    expr.split_whitespace().any(|t| t == token)
+}
+
+/// Cached `environment.bz2`, `<pf>.ebuild`, and `DEFINED_PHASES` captured before a VDB
+/// directory is deleted so `pkg_postrm` can still execute cleanly after file removal.
+#[derive(Debug, Clone, Default)]
+pub struct VdbHookSnapshot {
+    pub defined_phases: Vec<CompactString>,
+    pub env_bz2: Vec<u8>,
+    pub ebuild_source: Option<Vec<u8>>,
+}
+
+impl VdbHookSnapshot {
+    pub fn capture(pkg: &InstalledPkg) -> Self {
+        let defined_phases = fs::read_to_string(pkg.vdb_dir.join("DEFINED_PHASES"))
+            .map(|s| s.split_whitespace().map(CompactString::new).collect())
+            .unwrap_or_default();
+        let env_bz2 = fs::read(pkg.vdb_dir.join("environment.bz2")).unwrap_or_default();
+        let ebuild_source = fs::read(pkg.vdb_dir.join(format!("{}.ebuild", pkg.cpv.pf()))).ok();
+        Self {
+            defined_phases,
+            env_bz2,
+            ebuild_source,
+        }
+    }
+}
+
+/// Extra lifecycle context passed to PMS phase execution (`MERGE_TYPE`, `REPLACING_VERSIONS`, etc.).
+#[derive(Debug, Clone, Default)]
+pub struct PhaseContext {
+    pub merge_type: &'static str,
+    pub replacing_versions: String,
+    pub replaced_by_version: String,
+}
+
 /// Directory layout for a single package build under `${PORTAGE_TMPDIR}/portage/<cat>/<pf>`.
 #[derive(Debug, Clone)]
 pub struct BuildDirs {
@@ -119,10 +222,23 @@ pub struct BuildDirs {
 
 impl BuildDirs {
     pub fn prepare(tmpdir: &Path, cpv: &Cpv) -> Result<Self, EbuildError> {
+        Self::prepare_with_suffix(tmpdir, cpv, "")
+    }
+
+    pub fn prepare_with_suffix(
+        tmpdir: &Path,
+        cpv: &Cpv,
+        suffix: &str,
+    ) -> Result<Self, EbuildError> {
+        let dir_name = if suffix.is_empty() {
+            cpv.pf()
+        } else {
+            format!("{}-{suffix}", cpv.pf())
+        };
         let base = tmpdir
             .join("portage")
             .join(cpv.category.as_str())
-            .join(cpv.pf());
+            .join(dir_name);
         let work = base.join("work");
         let image = base.join("image");
         let temp = base.join("temp");
@@ -244,6 +360,8 @@ impl<'a> EbuildRunner<'a> {
         }
 
         let dirs = BuildDirs::prepare(&self.config.tmpdir, &record.cpv)?;
+        // Remove stale env snapshot if a prior `keepwork` build left one behind.
+        let _ = fs::remove_file(dirs.env_snapshot_path());
         let shim_path = dirs.temp.join("rmerge-pms.sh");
         fs::write(&shim_path, PMS_SHIM_SCRIPT).map_err(|source| EbuildError::Io {
             path: shim_path.clone(),
@@ -251,35 +369,39 @@ impl<'a> EbuildRunner<'a> {
         })?;
 
         // Collect all repo eclass search paths (own repo + masters + main repo).
-        let mut eclass_dirs = Vec::new();
-        let own_eclass = repo_root.join("eclass");
-        if own_eclass.is_dir() {
-            eclass_dirs.push(own_eclass);
-        }
-        for r in self.config.repos.repos.values() {
-            let ec = r.location.join("eclass");
-            if ec.is_dir() && !eclass_dirs.contains(&ec) {
-                eclass_dirs.push(ec);
-            }
-        }
+        let eclass_dirs = self.collect_eclass_dirs(repo_root);
 
-        // Start lightweight IPC server for `has_version` / `best_version`.
-        let ipc_server = IpcServer::start(&dirs.ipc_socket_path(), self.vdb)?;
+        // Start lightweight IPC server for `has_version` / `best_version` (supporting `-b` host BROOT).
+        let host_vdb = self.load_broot_vdb_if_needed();
+        let ipc_server =
+            IpcServer::start_with_broot(&dirs.ipc_socket_path(), self.vdb, host_vdb.as_ref())?;
 
-        let mut phases = vec![
+        let test_restricted = has_active_token(&record.meta.restrict, "test", eff_use);
+        let ctx = PhaseContext {
+            merge_type: "source",
+            ..PhaseContext::default()
+        };
+
+        let mut phases = Vec::with_capacity(8);
+        if record.meta.eapi.as_u8() >= 4
+            && phase_may_be_defined(&record.meta.defined_phases, EbuildPhase::Pretend)
+        {
+            phases.push(EbuildPhase::Pretend);
+        }
+        phases.extend([
             EbuildPhase::Setup,
             EbuildPhase::Unpack,
             EbuildPhase::Prepare,
             EbuildPhase::Configure,
             EbuildPhase::Compile,
-        ];
-        if run_tests {
+        ]);
+        if run_tests && !test_restricted {
             phases.push(EbuildPhase::Test);
         }
         phases.push(EbuildPhase::Install);
 
         for phase in phases {
-            self.run_single_phase_with_hooks(
+            self.run_single_phase_with_context(
                 record,
                 &ebuild_path,
                 &shim_path,
@@ -288,6 +410,7 @@ impl<'a> EbuildRunner<'a> {
                 eff_use,
                 distfiles,
                 phase,
+                &ctx,
                 hooks,
             )?;
         }
@@ -301,6 +424,220 @@ impl<'a> EbuildRunner<'a> {
         let env_bz2 = encoder.finish().unwrap_or_default();
 
         Ok((dirs, env_bz2))
+    }
+
+    /// Runs `pkg_preinst` or `pkg_postinst` for a package being merged (source or binary).
+    /// Skips spawning bash if `DEFINED_PHASES` confirms the phase is absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_pkg_merge_hook(
+        &self,
+        record: &EbuildRecord,
+        repo_root: &Path,
+        eff_use: &EffectiveUse,
+        phase: EbuildPhase,
+        merge_type: &'static str,
+        replacing_versions: &str,
+        image_dir: &Path,
+        env_bz2: &[u8],
+        existing_dirs: Option<&BuildDirs>,
+        hooks: &BuildHooks<'_>,
+    ) -> Result<(), EbuildError> {
+        if !phase_may_be_defined(&record.meta.defined_phases, phase) {
+            return Ok(());
+        }
+
+        let ebuild_path = record.ebuild_path(repo_root);
+        let owned_dirs;
+        let dirs = if let Some(d) = existing_dirs {
+            d
+        } else {
+            owned_dirs = BuildDirs::prepare_with_suffix(
+                &self.config.tmpdir,
+                &record.cpv,
+                &format!("hook-{}", phase.short_name()),
+            )?;
+            &owned_dirs
+        };
+
+        let shim_path = dirs.temp.join("rmerge-pms.sh");
+        if !shim_path.is_file() {
+            fs::write(&shim_path, PMS_SHIM_SCRIPT).map_err(|source| EbuildError::Io {
+                path: shim_path.clone(),
+                source,
+            })?;
+        }
+        // If no live `temp/environment` exists (e.g. binpkg install), restore from `environment.bz2`.
+        if !dirs.env_snapshot_path().is_file() && !env_bz2.is_empty() {
+            let mut dec = BzDecoder::new(env_bz2);
+            let mut raw = Vec::new();
+            if dec.read_to_end(&mut raw).is_ok() && !raw.is_empty() {
+                let _ = fs::write(dirs.env_snapshot_path(), raw);
+            }
+        }
+        if !dirs.env_snapshot_path().is_file() && !ebuild_path.is_file() {
+            return Ok(());
+        }
+
+        let mut phase_dirs = dirs.clone();
+        phase_dirs.image = image_dir.to_path_buf();
+        let eclass_dirs = self.collect_eclass_dirs(repo_root);
+        let host_vdb = self.load_broot_vdb_if_needed();
+        let ipc_server = IpcServer::start_with_broot(
+            &phase_dirs.ipc_socket_path(),
+            self.vdb,
+            host_vdb.as_ref(),
+        )?;
+
+        let ctx = PhaseContext {
+            merge_type,
+            replacing_versions: replacing_versions.to_owned(),
+            replaced_by_version: String::new(),
+        };
+        let res = self.run_single_phase_with_context(
+            record,
+            &ebuild_path,
+            &shim_path,
+            &phase_dirs,
+            &eclass_dirs,
+            eff_use,
+            &[],
+            phase,
+            &ctx,
+            hooks,
+        );
+        drop(ipc_server);
+        if existing_dirs.is_none() {
+            let _ = dirs.cleanup();
+        }
+        res
+    }
+
+    /// Runs `pkg_prerm` or `pkg_postrm` for an installed VDB package using its stored
+    /// `environment.bz2` (or `<pf>.ebuild`) and `REPLACED_BY_VERSION`.
+    pub fn run_vdb_unmerge_hook(
+        &self,
+        pkg: &InstalledPkg,
+        phase: EbuildPhase,
+        replaced_by_version: &str,
+        hooks: &BuildHooks<'_>,
+    ) -> Result<(), EbuildError> {
+        let snap = VdbHookSnapshot::capture(pkg);
+        self.run_vdb_unmerge_hook_with_snapshot(pkg, &snap, phase, replaced_by_version, hooks)
+    }
+
+    /// Runs `pkg_prerm` or `pkg_postrm` using a pre-captured `VdbHookSnapshot` (so `pkg_postrm`
+    /// works even after `pkg.vdb_dir` has been removed).
+    pub fn run_vdb_unmerge_hook_with_snapshot(
+        &self,
+        pkg: &InstalledPkg,
+        snap: &VdbHookSnapshot,
+        phase: EbuildPhase,
+        replaced_by_version: &str,
+        hooks: &BuildHooks<'_>,
+    ) -> Result<(), EbuildError> {
+        if !snap.defined_phases.is_empty() && !phase_may_be_defined(&snap.defined_phases, phase) {
+            return Ok(());
+        }
+        if snap.env_bz2.is_empty() && snap.ebuild_source.is_none() {
+            return Ok(());
+        }
+
+        let dirs = BuildDirs::prepare_with_suffix(
+            &self.config.tmpdir,
+            &pkg.cpv,
+            &format!("unmerge-{}", phase.short_name()),
+        )?;
+        let shim_path = dirs.temp.join("rmerge-pms.sh");
+        fs::write(&shim_path, PMS_SHIM_SCRIPT).map_err(|source| EbuildError::Io {
+            path: shim_path.clone(),
+            source,
+        })?;
+
+        if !snap.env_bz2.is_empty() {
+            let mut dec = BzDecoder::new(snap.env_bz2.as_slice());
+            let mut raw = Vec::new();
+            if dec.read_to_end(&mut raw).is_ok() && !raw.is_empty() {
+                let _ = fs::write(dirs.env_snapshot_path(), raw);
+            }
+        }
+        let ebuild_path = dirs.temp.join(format!("{}.ebuild", pkg.cpv.pf()));
+        if let Some(ref eb_bytes) = snap.ebuild_source {
+            let _ = fs::write(&ebuild_path, eb_bytes);
+        }
+
+        let record = EbuildRecord {
+            repo: pkg.repository.clone(),
+            cpv: pkg.cpv.clone(),
+            meta: rmerge_pms::Md5Cache {
+                eapi: pkg.eapi,
+                slot: pkg.slot.clone(),
+                iuse: pkg.iuse.clone(),
+                defined_phases: snap.defined_phases.clone(),
+                ..rmerge_pms::Md5Cache::default()
+            },
+        };
+        let eff_use = EffectiveUse {
+            enabled: pkg.use_flags.clone(),
+            ..EffectiveUse::default()
+        };
+        let eclass_dirs: Vec<PathBuf> = self
+            .config
+            .repos
+            .repos
+            .values()
+            .map(|r| r.location.join("eclass"))
+            .filter(|p| p.is_dir())
+            .collect();
+
+        let host_vdb = self.load_broot_vdb_if_needed();
+        let ipc_server =
+            IpcServer::start_with_broot(&dirs.ipc_socket_path(), self.vdb, host_vdb.as_ref())?;
+        let ctx = PhaseContext {
+            merge_type: "",
+            replacing_versions: String::new(),
+            replaced_by_version: replaced_by_version.to_owned(),
+        };
+        let res = self.run_single_phase_with_context(
+            &record,
+            &ebuild_path,
+            &shim_path,
+            &dirs,
+            &eclass_dirs,
+            &eff_use,
+            &[],
+            phase,
+            &ctx,
+            hooks,
+        );
+        drop(ipc_server);
+        let _ = dirs.cleanup();
+        res
+    }
+
+    fn collect_eclass_dirs(&self, repo_root: &Path) -> Vec<PathBuf> {
+        let mut eclass_dirs = Vec::new();
+        let own_eclass = repo_root.join("eclass");
+        if own_eclass.is_dir() {
+            eclass_dirs.push(own_eclass);
+        }
+        for r in self.config.repos.repos.values() {
+            let ec = r.location.join("eclass");
+            if ec.is_dir() && !eclass_dirs.contains(&ec) {
+                eclass_dirs.push(ec);
+            }
+        }
+        eclass_dirs
+    }
+
+    fn load_broot_vdb_if_needed(&self) -> Option<Vdb> {
+        if self.config.paths.root == Path::new("/") {
+            return None;
+        }
+        let host_vdb_dir = Path::new("/var/db/pkg");
+        host_vdb_dir
+            .is_dir()
+            .then(|| Vdb::load(host_vdb_dir).ok())
+            .flatten()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -341,6 +678,38 @@ impl<'a> EbuildRunner<'a> {
         phase: EbuildPhase,
         hooks: &BuildHooks<'_>,
     ) -> Result<(), EbuildError> {
+        let ctx = PhaseContext {
+            merge_type: "source",
+            ..PhaseContext::default()
+        };
+        self.run_single_phase_with_context(
+            record,
+            ebuild_path,
+            shim_path,
+            dirs,
+            eclass_dirs,
+            eff_use,
+            distfiles,
+            phase,
+            &ctx,
+            hooks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_single_phase_with_context(
+        &self,
+        record: &EbuildRecord,
+        ebuild_path: &Path,
+        shim_path: &Path,
+        dirs: &BuildDirs,
+        eclass_dirs: &[PathBuf],
+        eff_use: &EffectiveUse,
+        distfiles: &[String],
+        phase: EbuildPhase,
+        ctx: &PhaseContext,
+        hooks: &BuildHooks<'_>,
+    ) -> Result<(), EbuildError> {
         if let Some(on_phase) = hooks.on_phase {
             on_phase(phase);
         }
@@ -366,6 +735,12 @@ impl<'a> EbuildRunner<'a> {
             .iter()
             .map(compact_str::CompactString::as_str)
             .collect();
+        let iuse_list: Vec<&str> = record
+            .meta
+            .iuse
+            .iter()
+            .map(compact_str::CompactString::as_str)
+            .collect();
         let eclass_path_joined = eclass_dirs
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -377,10 +752,18 @@ impl<'a> EbuildRunner<'a> {
             .map(|p| p.join("files"))
             .unwrap_or_default();
 
-        let mut cmd = if self.enable_sandbox && phase.is_sandboxed() {
+        // Honor PMS Section 7 RESTRICT (`sandbox`, `userpriv`, `network-sandbox`) & PROPERTIES (`test_network`).
+        let pkg_no_sandbox = has_active_token(&record.meta.restrict, "sandbox", eff_use)
+            || has_active_token(&record.meta.restrict, "userpriv", eff_use);
+        let pkg_no_net_sandbox =
+            has_active_token(&record.meta.restrict, "network-sandbox", eff_use)
+                || (phase == EbuildPhase::Test
+                    && has_active_token(&record.meta.properties, "test_network", eff_use));
+
+        let mut cmd = if self.enable_sandbox && !pkg_no_sandbox && phase.is_sandboxed() {
             let mut c = Command::new(&self.rmerge_bin);
             c.arg("__sandbox-exec");
-            if self.enable_network_sandbox && phase.is_network_isolated() {
+            if self.enable_network_sandbox && !pkg_no_net_sandbox && phase.is_network_isolated() {
                 c.arg("--net-isolate");
             }
             c.arg("--rw").arg(&dirs.base);
@@ -405,6 +788,7 @@ impl<'a> EbuildRunner<'a> {
         }
 
         // Populate standard PMS Section 11.1 environment variables.
+        let eapi = record.meta.eapi;
         let p = record.cpv.p();
         let pf = record.cpv.pf();
         let pv = record.cpv.version.without_revision().to_string();
@@ -413,11 +797,23 @@ impl<'a> EbuildRunner<'a> {
         let s_dir = dirs.work.join(&p);
         let arch = self.config.var("ARCH").unwrap_or("amd64").trim();
         let default_abi = self.config.var("DEFAULT_ABI").unwrap_or(arch).trim();
+        let chost = self
+            .config
+            .var("CHOST")
+            .or_else(|| self.config.var("CHOST_amd64"))
+            .unwrap_or("x86_64-pc-linux-gnu")
+            .trim();
+        let cbuild = self.config.var("CBUILD").unwrap_or(chost).trim();
+        let d_val = format_pms_path(&dirs.image, eapi, false);
+        let root_val = format_pms_path(&self.config.paths.root, eapi, true);
+        let broot_val = if eapi.as_u8() >= 7 { "" } else { "/" };
 
-        cmd.env("EAPI", record.meta.eapi.to_string())
+        cmd.env("EAPI", eapi.to_string())
             .env("ARCH", arch)
             .env("ABI", self.config.var("ABI").unwrap_or(default_abi).trim())
             .env("DEFAULT_ABI", default_abi)
+            .env("CHOST", chost)
+            .env("CBUILD", cbuild)
             .env(
                 "LIBDIR_amd64",
                 self.config.var("LIBDIR_amd64").unwrap_or("lib64"),
@@ -431,27 +827,29 @@ impl<'a> EbuildRunner<'a> {
             .env("PF", &pf)
             .env("SLOT", record.meta.slot.to_string())
             .env("USE", use_list.join(" "))
+            .env("RMERGE_EFFECTIVE_IUSE", iuse_list.join(" "))
             .env("A", distfiles.join(" "))
-            .env("MERGE_TYPE", "source")
+            .env("MERGE_TYPE", ctx.merge_type)
+            .env("REPLACING_VERSIONS", &ctx.replacing_versions)
+            .env("REPLACED_BY_VERSION", &ctx.replaced_by_version)
             .env("PORTAGE_TMPDIR", &self.config.tmpdir)
+            .env("PORTAGE_BUILDDIR", &dirs.base)
+            .env("PORTAGE_LOG_FILE", dirs.build_log_path())
             .env("WORKDIR", &dirs.work)
             .env("S", &s_dir)
-            .env("D", format!("{}/", dirs.image.display()))
-            .env("ED", format!("{}/", dirs.image.display()))
+            .env("D", &d_val)
+            .env("ED", &d_val)
             .env("T", &dirs.temp)
             .env("HOME", &dirs.home)
             .env("FILESDIR", &filesdir)
             .env("DISTDIR", &self.config.distdir)
-            .env("ROOT", format!("{}/", self.config.paths.root.display()))
-            .env("EROOT", format!("{}/", self.config.paths.root.display()))
+            .env("ROOT", &root_val)
+            .env("EROOT", &root_val)
             .env("EPREFIX", "")
-            .env("BROOT", "")
-            .env("SYSROOT", format!("{}/", self.config.paths.root.display()))
-            .env("ESYSROOT", format!("{}/", self.config.paths.root.display()))
-            .env(
-                "EBUILD_PHASE",
-                phase.func_name().split('_').nth(1).unwrap_or(""),
-            )
+            .env("BROOT", broot_val)
+            .env("SYSROOT", &root_val)
+            .env("ESYSROOT", &root_val)
+            .env("EBUILD_PHASE", phase.short_name())
             .env("EBUILD_PHASE_FUNC", phase.func_name())
             .env("RMERGE_BIN", &self.rmerge_bin)
             .env("RMERGE_IPC_SOCK", dirs.ipc_socket_path())
@@ -465,6 +863,9 @@ impl<'a> EbuildRunner<'a> {
                     .join("patches")
                     .join(record.cpv.category.as_str()),
             );
+        if eapi.as_u8() < 4 {
+            cmd.env("AA", distfiles.join(" "));
+        }
 
         cmd.current_dir(&dirs.work).stdin(Stdio::null());
 

@@ -2,15 +2,12 @@
 
 [简体中文](README.zh-CN.md)
 
-Portage-compatible Gentoo package manager written in Rust 2024 under the BSD 2-Clause license.
+Portage-compatible Gentoo package manager written in Rust .
 
 ## Design Goals
 
-- **Memory safety**: `#![forbid(unsafe_code)]` across all workspace crates.
 - **Performance**: parallel `md5-cache` indexing, `rkyv` binary cache, dense `u32` candidate spaces over `astral-pubgrub`, Unix socket IPC for ebuild helpers, parallel ELF/MD5 post-processing.
 - **Portage interoperability**: reads and writes native `/etc/portage`, `/var/db/pkg` (VDB), `/var/lib/portage/world`, `CONFIG_PROTECT` (`._cfgNNNN_`), `NEEDED.ELF.2`/`PROVIDES`/`REQUIRES`, and GLEP 78 GPKG / legacy XPAK binary packages. Switch freely between `rmerge` and `emerge`.
-- **Clean-room BSD-2-Clause**: implemented from PMS (EAPI 0–9) and Gentoo GLEP specifications; invokes host `/bin/bash` strictly across OS process boundaries.
-- **Bilingual CLI**: Simplified Chinese (`zh-CN`) and English (`en-US`), auto-detected from locale or `--lang`.
 
 ## Workspace Layout
 

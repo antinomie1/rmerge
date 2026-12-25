@@ -3,6 +3,7 @@ use rmerge_pms::{Atom, Cpv, Eapi, Md5Cache, Slot};
 use rmerge_repo::{EbuildRecord, InstalledPkg, RepoIndex, Vdb, WorldFile};
 use rmerge_solver::{ActionKind, SolveOptions, compute_depclean, resolve};
 use rustc_hash::FxHashSet;
+use std::fs;
 use std::path::PathBuf;
 use tempfile::tempdir;
 
@@ -477,4 +478,119 @@ fn targeted_depclean_blocks_needed_deps_and_allows_unneeded_and_co_removal() {
     );
     assert_eq!(plan_both.removable.len(), 2);
     assert_eq!(plan_both.blocked.len(), 0);
+}
+
+#[test]
+fn subslot_operator_upgrade_schedules_dependent_rebuild_in_order() {
+    let (_tmp, cfg) = empty_config();
+    let index = RepoIndex::from_records(
+        vec![
+            make_record("dev-libs/foo-1.0", "0/1", "", &[], ""),
+            make_record("dev-libs/foo-2.0", "0/2", "", &[], ""),
+            make_record("app-misc/consumer-1.0", "0", "dev-libs/foo:=", &[], ""),
+        ],
+        &cfg,
+    );
+
+    let mk_inst = |cpv: &str, slot: &str, rdepend: &str| InstalledPkg {
+        cpv: cpv.parse().unwrap(),
+        eapi: Eapi::Eapi8,
+        slot: slot.parse().unwrap(),
+        repository: "gentoo".into(),
+        use_flags: FxHashSet::default(),
+        iuse: Vec::new(),
+        rdepend: rdepend.to_owned(),
+        pdepend: String::new(),
+        bdepend: String::new(),
+        idepend: String::new(),
+        depend: String::new(),
+        description: String::new(),
+        counter: 1,
+        build_id: None,
+        size: 100,
+        build_time: 0,
+        needed_elf2: Vec::new(),
+        provides: String::new(),
+        requires: String::new(),
+        vdb_dir: PathBuf::new(),
+    };
+
+    let vdb = Vdb::from_packages(vec![
+        mk_inst("dev-libs/foo-1.0", "0/1", ""),
+        mk_inst("app-misc/consumer-1.0", "0", "dev-libs/foo:0/1="),
+    ]);
+
+    let opts = SolveOptions {
+        update: true,
+        ..SolveOptions::default()
+    };
+    let plan = resolve(
+        &["dev-libs/foo".parse().unwrap()],
+        &cfg,
+        &index,
+        &vdb,
+        &opts,
+    )
+    .unwrap();
+    let cpvs: Vec<String> = plan.actions.iter().map(|a| a.cpv.to_string()).collect();
+    assert_eq!(
+        cpvs,
+        vec![
+            "dev-libs/foo-2.0".to_owned(),
+            "app-misc/consumer-1.0".to_owned(),
+        ],
+        "subslot upgrade must rebuild bound consumer AFTER upgraded lib"
+    );
+    assert_eq!(plan.actions[1].kind, ActionKind::Reinstall);
+}
+
+#[test]
+fn profile_package_provided_satisfies_dependency() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("var/db/repos/gentoo");
+    let profile = repo.join("profiles/base");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("eapi"), "5\n").unwrap();
+    fs::write(profile.join("make.defaults"), "ARCH=\"amd64\"\n").unwrap();
+    fs::write(profile.join("package.provided"), "virtual/provided-1.0\n").unwrap();
+    fs::create_dir_all(root.join("etc/portage/repos.conf")).unwrap();
+    fs::write(
+        root.join("etc/portage/repos.conf/gentoo.conf"),
+        format!(
+            "[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = {}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&profile, root.join("etc/portage/make.profile")).unwrap();
+    fs::write(
+        root.join("etc/portage/make.conf"),
+        "ACCEPT_KEYWORDS=\"amd64\"\n",
+    )
+    .unwrap();
+
+    let cfg = PortageConfig::load(PortagePaths::new(root, root)).unwrap();
+    assert_eq!(cfg.profile.package_provided.len(), 1);
+
+    let index = RepoIndex::from_records(
+        vec![make_record(
+            "app-misc/needs-prov-1.0",
+            "0",
+            ">=virtual/provided-1.0",
+            &[],
+            "",
+        )],
+        &cfg,
+    );
+    let plan = resolve(
+        &["app-misc/needs-prov".parse().unwrap()],
+        &cfg,
+        &index,
+        &Vdb::default(),
+        &SolveOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.actions.len(), 1);
+    assert_eq!(plan.actions[0].cpv.to_string(), "app-misc/needs-prov-1.0");
 }

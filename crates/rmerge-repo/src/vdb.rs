@@ -245,7 +245,8 @@ impl Vdb {
                     let in_iuse = pkg
                         .iuse
                         .iter()
-                        .any(|i| i.trim_start_matches(['+', '-']) == ud.flag.as_str());
+                        .any(|i| i.trim_start_matches(['+', '-']) == ud.flag.as_str())
+                        || pkg.use_flags.contains(&ud.flag);
                     let state = in_iuse.then(|| pkg.use_flags.contains(&ud.flag));
                     ud.is_satisfied(state, false)
                 })

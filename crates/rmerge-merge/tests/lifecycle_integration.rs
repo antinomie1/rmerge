@@ -399,3 +399,314 @@ src_install() {
     assert!(!root.join("etc/lc_seen").exists());
     dirs.cleanup().unwrap();
 }
+
+#[test]
+fn pms_ver_rs_ver_cut_readonly_eclass_vars_and_cbuild_parity() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let repo_dir = root.join("var/db/repos/testrepo");
+
+    write_file(
+        &root.join("etc/portage/repos.conf/testrepo.conf"),
+        &format!(
+            "[DEFAULT]\nmain-repo = testrepo\n\n[testrepo]\nlocation = {}\n",
+            repo_dir.display()
+        ),
+    );
+    write_file(
+        &root.join("etc/portage/make.conf"),
+        &format!(
+            "ACCEPT_KEYWORDS=\"amd64\"\nFEATURES=\"-sandbox\"\nCHOST=\"x86_64-pc-linux-gnu\"\nPORTAGE_TMPDIR=\"{}\"\nDISTDIR=\"{}\"\n",
+            root.join("var/tmp").display(),
+            root.join("var/cache/distfiles").display(),
+        ),
+    );
+    write_file(
+        &repo_dir.join("eclass/dummy-ml.eclass"),
+        r#"if [[ -z ${_DUMMY_ML_ECLASS} ]]; then
+_DUMMY_ML_ECLASS=1
+_DUMMY_ML_FLAGS=( abi_x86_64:amd64 abi_x86_32:x86 )
+readonly _DUMMY_ML_FLAGS
+GNOME_PV="$(ver_rs 1- .)"
+S="${WORKDIR}/${PN}-${GNOME_PV}"
+fi
+"#,
+    );
+
+    let ebuild_path = repo_dir.join("x11-libs/verdemo/verdemo-0.8.9.ebuild");
+    write_file(
+        &ebuild_path,
+        r#"EAPI=8
+inherit dummy-ml
+
+src_unpack() {
+    mkdir -p "${WORKDIR}/verdemo-0.8.9"
+}
+
+src_configure() {
+    [[ "${S}" == "${WORKDIR}/verdemo-0.8.9" ]] || die -n "bad S: ${S}"
+    [[ "$(ver_rs 1- .)" == "0.8.9" ]] || die -n "bad ver_rs default"
+    [[ "$(ver_rs 1- . 46_beta)" == "46.beta" ]] || die -n "bad ver_rs gnome"
+    [[ "$(ver_rs 1 - 2 _ 1.2.3)" == "1-2_3" ]] || die -n "bad ver_rs multi"
+    [[ "$(ver_rs 0 x 1.2)" == "1.2" ]] || die -n "ver_rs must not replace empty leading sep"
+    [[ "$(ver_cut 1-2)" == "0.8" ]] || die -n "bad ver_cut 1-2"
+    [[ "$(ver_cut 1-3 1.2_alpha3)" == "1.2_alpha" ]] || die -n "ver_cut must keep orig seps"
+    [[ "$(ver_cut 1-2 1a2)" == "1a" ]] || die -n "ver_cut must keep empty sep"
+    [[ "${#_DUMMY_ML_FLAGS[@]}" -eq 2 ]] || die -n "readonly eclass array lost across phases"
+    [[ "${CBUILD}" == "x86_64-pc-linux-gnu" ]] || die -n "missing CBUILD: ${CBUILD}"
+    nonfatal die -n "expected nonfatal failure" && die "nonfatal die -n must return 1"
+    return 0
+}
+
+src_install() {
+    insinto /etc
+    newins - vercheck.txt <<<"${CBUILD}|${_DUMMY_ML_FLAGS[0]}|$(ver_rs 1- .)"
+}
+"#,
+    );
+
+    let config = PortageConfig::load(PortagePaths::new(root, root)).unwrap();
+    let vdb = Vdb::default();
+    let runner = EbuildRunner::new(&config, &vdb);
+    let record = EbuildRecord {
+        repo: "testrepo".into(),
+        cpv: "x11-libs/verdemo-0.8.9".parse::<Cpv>().unwrap(),
+        meta: Md5Cache {
+            eapi: Eapi::Eapi8,
+            slot: Slot::default(),
+            keywords: vec!["amd64".into()],
+            ..Md5Cache::default()
+        },
+    };
+    let eff_use = rmerge_config::EffectiveUse::default();
+    let (dirs, _) = runner
+        .build_package(&record, &repo_dir, &eff_use, &[], false)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dirs.image.join("etc/vercheck.txt")).unwrap(),
+        "x86_64-pc-linux-gnu|abi_x86_64:amd64|0.8.9\n"
+    );
+    dirs.cleanup().unwrap();
+}
+
+#[test]
+fn pms_eapi8_eapi9_helpers_domo_doman_eapply_dosym_fperms_and_vdb_subslot_binding() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let repo_dir = root.join("var/db/repos/testrepo");
+
+    write_file(
+        &root.join("etc/portage/repos.conf/testrepo.conf"),
+        &format!(
+            "[DEFAULT]\nmain-repo = testrepo\n\n[testrepo]\nlocation = {}\n",
+            repo_dir.display()
+        ),
+    );
+    write_file(
+        &root.join("etc/portage/make.conf"),
+        &format!(
+            "ACCEPT_KEYWORDS=\"amd64\"\nFEATURES=\"-sandbox\"\nPORTAGE_TMPDIR=\"{}\"\nDISTDIR=\"{}\"\n",
+            root.join("var/tmp").display(),
+            root.join("var/cache/distfiles").display(),
+        ),
+    );
+    write_file(
+        &repo_dir.join("eclass/extra-flag.eclass"),
+        "IUSE=\"from-eclass\"\n",
+    );
+
+    let ebuild_path = repo_dir.join("app-misc/pmsfull/pmsfull-2.0.ebuild");
+    write_file(
+        &ebuild_path,
+        r##"EAPI=9
+inherit extra-flag
+SLOT="0"
+IUSE="+local-flag"
+RESTRICT="test"
+RDEPEND="dev-libs/foo:="
+
+src_unpack() {
+    mkdir -p "${S}/docs/html" "${S}/po"
+    printf 'hello world\n' > "${S}/greeting.txt"
+    cat > "${S}/fix.patch" <<'EOF'
+--- greeting.txt
++++ greeting.txt
+@@ -1 +1 @@
+-hello world
++hello pms
+EOF
+    printf 'mo-data' > "${S}/po/de.mo"
+    printf 'man-data' > "${S}/pmsfull.1.gz"
+    printf 'de-man' > "${S}/pmsfull.de.1"
+    printf 'readme' > "${S}/README.md"
+    printf '<html>ok</html>' > "${S}/docs/html/index.html"
+    printf 'lib-bytes' > "${S}/libdemo.so.1"
+    ln -s libdemo.so.1 "${S}/libdemo.so"
+}
+
+src_prepare() {
+    eapply -p0 "${S}/fix.patch"
+    eapply_user
+}
+
+src_configure() {
+    # PMS EAPI 7+: D/ED/ROOT MUST NOT end with trailing slash
+    [[ "${D}" != */ ]] || die "EAPI 9 D must not have trailing slash: ${D}"
+    [[ "${ROOT}" != */ ]] || die "EAPI 9 ROOT must not have trailing slash: ${ROOT}"
+    # Eclass IUSE accumulation works with in_iuse
+    in_iuse from-eclass || die "eclass IUSE missing from in_iuse"
+    in_iuse local-flag || die "ebuild IUSE missing from in_iuse"
+    [[ "$(usev local-flag CUSTOM_OUT)" == "CUSTOM_OUT" ]] || die "EAPI 8 usev 2-arg failed"
+    [[ "$(use_with local-flag feat '')" == "--with-feat=" ]] || die "EAPI 4+ use_with empty arg failed"
+    [[ "$(hasv b a b c)" == "b" ]] || die "hasv failed"
+    addread /dev/null
+    addwrite "${T}"
+    adddeny /nonexistent
+    addpredict /dev/null
+    edo true
+    true | true
+    pipestatus -v >/dev/null || die "pipestatus failed"
+}
+
+src_test() {
+    die "RESTRICT=test must skip src_test"
+}
+
+src_install() {
+    domo "${S}/po/de.mo"
+    doman "${S}/pmsfull.1.gz" "${S}/pmsfull.de.1"
+    newheader - pmsfull.h <<<"#define PMS 9"
+    dolib.so "${S}/libdemo.so.1" "${S}/libdemo.so"
+    dosym -r /usr/bin/future-target /usr/sbin/rel-link
+    insinto /etc/pmsfull
+    doins "${S}/greeting.txt"
+    fperms -R u=rwX,g=rX,o= /etc/pmsfull
+    DOCS=( README.md )
+    HTML_DOCS=( docs/html/index.html )
+    einstalldocs
+    docompress -x /usr/share/doc/${PF}/README.md
+    dostrip -x /usr/lib64/libdemo.so.1
+}
+"##,
+    );
+
+    let config = PortageConfig::load(PortagePaths::new(root, root)).unwrap();
+    // Seed VDB with `dev-libs/foo-1.0` in `SLOT="0/5"` so `write_vdb_atomic` binds `dev-libs/foo:=` -> `:0/5=`.
+    let foo_vdb = rmerge_repo::InstalledPkg {
+        cpv: "dev-libs/foo-1.0".parse().unwrap(),
+        eapi: Eapi::Eapi8,
+        slot: "0/5".parse().unwrap(),
+        repository: "testrepo".into(),
+        use_flags: std::collections::HashSet::default(),
+        iuse: Vec::new(),
+        rdepend: String::new(),
+        pdepend: String::new(),
+        bdepend: String::new(),
+        idepend: String::new(),
+        depend: String::new(),
+        description: String::new(),
+        counter: 1,
+        build_id: None,
+        size: 10,
+        build_time: 0,
+        needed_elf2: Vec::new(),
+        provides: String::new(),
+        requires: String::new(),
+        vdb_dir: root.join("var/db/pkg/dev-libs/foo-1.0"),
+    };
+    let vdb = Vdb::from_packages(vec![foo_vdb]);
+    let runner = EbuildRunner::new(&config, &vdb);
+
+    let record = EbuildRecord {
+        repo: "testrepo".into(),
+        cpv: "app-misc/pmsfull-2.0".parse::<Cpv>().unwrap(),
+        meta: Md5Cache {
+            eapi: Eapi::Eapi9,
+            slot: Slot::default(),
+            keywords: vec!["amd64".into()],
+            iuse: vec!["from-eclass".into(), "+local-flag".into()],
+            restrict: "test".to_owned(),
+            rdepend: "dev-libs/foo:=".to_owned(),
+            ..Md5Cache::default()
+        },
+    };
+    let mut eff_use = rmerge_config::EffectiveUse::default();
+    eff_use.enabled.insert("local-flag".into());
+
+    // Pass `run_tests = true` to verify `RESTRICT="test"` skips `src_test`!
+    let (dirs, env_bz2) = runner
+        .build_package(&record, &repo_dir, &eff_use, &[], true)
+        .unwrap();
+
+    // Verify all PMS helpers produced exact expected image layout
+    assert_eq!(
+        fs::read_to_string(dirs.image.join("etc/pmsfull/greeting.txt")).unwrap(),
+        "hello pms\n"
+    );
+    assert_eq!(
+        fs::metadata(dirs.image.join("etc/pmsfull/greeting.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o640
+    );
+    assert!(
+        dirs.image
+            .join("usr/share/locale/de/LC_MESSAGES/pmsfull.mo")
+            .is_file()
+    );
+    assert!(dirs.image.join("usr/share/man/man1/pmsfull.1.gz").is_file());
+    assert!(dirs.image.join("usr/share/man/de/man1/pmsfull.1").is_file());
+    assert_eq!(
+        fs::read_to_string(dirs.image.join("usr/include/pmsfull.h")).unwrap(),
+        "#define PMS 9\n"
+    );
+    assert!(
+        fs::symlink_metadata(dirs.image.join("usr/lib64/libdemo.so"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_link(dirs.image.join("usr/sbin/rel-link")).unwrap(),
+        std::path::PathBuf::from("../bin/future-target")
+    );
+    assert!(
+        dirs.image
+            .join("usr/share/doc/pmsfull-2.0/README.md")
+            .is_file()
+    );
+    assert!(
+        dirs.image
+            .join("usr/share/doc/pmsfull-2.0/html/index.html")
+            .is_file()
+    );
+    assert!(
+        fs::read_to_string(dirs.temp.join("rmerge.docompress"))
+            .unwrap()
+            .contains("exclude /usr/share/doc/pmsfull-2.0/README.md")
+    );
+
+    // Merge and verify VDB `RDEPEND` bound `dev-libs/foo:=` to `dev-libs/foo:0/5=`!
+    merge_image(
+        &dirs.image,
+        &record,
+        Some(&ebuild_path),
+        &eff_use,
+        &env_bz2,
+        None,
+        &config,
+        &vdb,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("var/db/pkg/app-misc/pmsfull-2.0/RDEPEND"))
+            .unwrap()
+            .trim(),
+        "dev-libs/foo:0/5="
+    );
+    dirs.cleanup().unwrap();
+}

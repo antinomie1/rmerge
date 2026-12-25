@@ -44,6 +44,10 @@ impl Default for DownloadOptions {
     }
 }
 
+/// Matches Portage's standard `FETCHCOMMAND` User-Agent from `make.globals` so mirrors
+/// (e.g. USTC) that block generic `Wget`/`curl` scrapers serve Gentoo distfiles and binpkgs.
+const PORTAGE_USER_AGENT: &str = "Portage (Gentoo, gentoo.org) distfile-fetch";
+
 pub(crate) fn build_http_agent(timeout_secs: u64) -> Agent {
     Agent::config_builder()
         .timeout_resolve(Some(Duration::from_secs(10.min(timeout_secs))))
@@ -51,7 +55,7 @@ pub(crate) fn build_http_agent(timeout_secs: u64) -> Agent {
         .timeout_recv_response(Some(Duration::from_secs(timeout_secs)))
         .timeout_per_read(Some(Duration::from_secs(timeout_secs)))
         .timeout_per_write(Some(Duration::from_secs(timeout_secs)))
-        .user_agent("Wget/1.25.0")
+        .user_agent(PORTAGE_USER_AGENT)
         .build()
         .into()
 }
@@ -63,7 +67,7 @@ fn build_probe_agent(timeout_secs: u64) -> Agent {
         .timeout_recv_response(Some(Duration::from_secs(10.min(timeout_secs))))
         .timeout_per_read(Some(Duration::from_secs(10.min(timeout_secs))))
         .http_status_as_error(false)
-        .user_agent("Wget/1.25.0")
+        .user_agent(PORTAGE_USER_AGENT)
         .build()
         .into()
 }
@@ -154,7 +158,7 @@ fn emit_status(multi: &MultiProgress, show: bool, msg: &str) {
     if multi.is_hidden() {
         eprintln!("{msg}");
     } else {
-        let _ = multi.println(msg);
+        multi.suspend(|| eprintln!("{msg}"));
     }
 }
 

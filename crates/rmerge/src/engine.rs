@@ -171,7 +171,7 @@ fn emit_line(multi: &MultiProgress, quiet: bool, msg: &str) {
     if multi.is_hidden() {
         eprintln!("{msg}");
     } else {
-        let _ = multi.println(msg);
+        multi.suspend(|| eprintln!("{msg}"));
     }
 }
 
@@ -570,7 +570,19 @@ fn build_and_merge_single(
         return Err(EngineError::BinPkgRequired(cpv_str));
     }
 
-    // Source fallback: if this action originally targeted a binpkg, ensure its distfiles are fetched.
+    // Source fallback: if this action originally targeted a binpkg, notify clearly and fetch distfiles.
+    if action.is_binpkg {
+        emit_line(
+            exec_ui.multi,
+            opts.quiet,
+            &format!(
+                "  {} {}: {}",
+                style_err("[!]", Style::new().yellow().bold()),
+                style_err(&cpv_str, Style::new().bold()),
+                exec_ui.t.binpkg_fallback_to_source(),
+            ),
+        );
+    }
     if action.is_binpkg && !distfile_names.is_empty() {
         let manifest = fs::read_to_string(record.manifest_path(repo_root))
             .ok()
@@ -722,7 +734,7 @@ fn build_and_merge_single(
         }
     }
 
-    // Serialized atomic merge + VDB commit gate (prevents any filesystem/VDB races).
+    // Serialized atomic merge + PMS `pkg_preinst` / `pkg_prerm` / `pkg_postrm` / `pkg_postinst` gate.
     exec_ui.tracker.set(
         job_idx,
         &cpv_str,
@@ -733,21 +745,107 @@ fn build_and_merge_single(
     let ebuild_path = record.ebuild_path(repo_root);
     let report = {
         let mut vdb_guard = merge_vdb.lock().expect("vdb mutex poisoned");
-        let replacing = action
+        let replacing_pkg = action
             .replacing
             .as_ref()
-            .and_then(|old_cpv| vdb_guard.get_cpv(old_cpv));
+            .and_then(|old_cpv| vdb_guard.get_cpv(old_cpv))
+            .cloned();
+        let replacing_snap = replacing_pkg
+            .as_ref()
+            .map(rmerge_ebuild::VdbHookSnapshot::capture);
+        let replacing_vers = replacing_pkg
+            .as_ref()
+            .map(|old| old.cpv.version.to_string())
+            .unwrap_or_default();
+        let new_pvr = record.cpv.version.to_string();
+
+        let hook_runner = EbuildRunner::new(config, &vdb_guard);
+        hook_runner.run_pkg_merge_hook(
+            record,
+            repo_root,
+            &action.use_state,
+            rmerge_ebuild::EbuildPhase::Preinst,
+            "source",
+            &replacing_vers,
+            &build_dirs.image,
+            &env_bz2,
+            Some(&build_dirs),
+            &hooks,
+        )?;
+        if let (Some(old), Some(snap)) = (&replacing_pkg, &replacing_snap)
+            && let Err(e) = hook_runner.run_vdb_unmerge_hook_with_snapshot(
+                old,
+                snap,
+                rmerge_ebuild::EbuildPhase::Prerm,
+                &new_pvr,
+                &hooks,
+            )
+        {
+            emit_line(
+                exec_ui.multi,
+                opts.quiet,
+                &format!(
+                    "  {} pkg_prerm {}: {e}",
+                    style_err("[!]", Style::new().yellow().bold()),
+                    old.cpv
+                ),
+            );
+        }
+
         let rep = merge_image(
             &build_dirs.image,
             record,
             Some(&ebuild_path),
             &action.use_state,
             &env_bz2,
-            replacing,
+            replacing_pkg.as_ref(),
             config,
             &vdb_guard,
         )?;
         *vdb_guard = Vdb::load(&config.paths.vdb_dir())?;
+
+        let post_runner = EbuildRunner::new(config, &vdb_guard);
+        if let (Some(old), Some(snap)) = (&replacing_pkg, &replacing_snap)
+            && let Err(e) = post_runner.run_vdb_unmerge_hook_with_snapshot(
+                old,
+                snap,
+                rmerge_ebuild::EbuildPhase::Postrm,
+                &new_pvr,
+                &hooks,
+            )
+        {
+            emit_line(
+                exec_ui.multi,
+                opts.quiet,
+                &format!(
+                    "  {} pkg_postrm {}: {e}",
+                    style_err("[!]", Style::new().yellow().bold()),
+                    old.cpv
+                ),
+            );
+        }
+        if let Err(e) = post_runner.run_pkg_merge_hook(
+            record,
+            repo_root,
+            &action.use_state,
+            rmerge_ebuild::EbuildPhase::Postinst,
+            "source",
+            &replacing_vers,
+            &build_dirs.image,
+            &env_bz2,
+            Some(&build_dirs),
+            &hooks,
+        ) {
+            emit_line(
+                exec_ui.multi,
+                opts.quiet,
+                &format!(
+                    "  {} pkg_postinst {}: {e}",
+                    style_err("[!]", Style::new().yellow().bold()),
+                    record.cpv
+                ),
+            );
+        }
         rep
     };
 
@@ -867,9 +965,14 @@ fn fetch_binpkg_only(
                         break;
                     }
                     Err(e) => {
-                        let msg = e.to_string();
-                        if !msg.contains("http status: 404")
-                            && !msg.contains("http status: 410")
+                        let reason = match &e {
+                            rmerge_fetch::FetchError::DownloadFailed { reason, .. } => {
+                                reason.clone()
+                            }
+                            other => other.to_string(),
+                        };
+                        if !reason.contains("http status: 404")
+                            && !reason.contains("http status: 410")
                             && let Some(h) = host
                             && let Ok(mut g) = dead_binhosts.lock()
                         {
@@ -879,7 +982,7 @@ fn fetch_binpkg_only(
                             exec_ui.multi,
                             opts.quiet,
                             &format!(
-                                "  {} binpkg {url}: {msg}",
+                                "  {} binpkg {url}: {reason}",
                                 style_err("[!]", Style::new().yellow().bold())
                             ),
                         );
@@ -1035,21 +1138,108 @@ fn try_install_binpkg(
     let ebuild_path = record.ebuild_path(repo_root);
     let report = {
         let mut vdb_guard = merge_vdb.lock().expect("vdb mutex poisoned");
-        let replacing = action
+        let replacing_pkg = action
             .replacing
             .as_ref()
-            .and_then(|old_cpv| vdb_guard.get_cpv(old_cpv));
+            .and_then(|old_cpv| vdb_guard.get_cpv(old_cpv))
+            .cloned();
+        let replacing_snap = replacing_pkg
+            .as_ref()
+            .map(rmerge_ebuild::VdbHookSnapshot::capture);
+        let replacing_vers = replacing_pkg
+            .as_ref()
+            .map(|old| old.cpv.version.to_string())
+            .unwrap_or_default();
+        let new_pvr = record.cpv.version.to_string();
+        let bin_hooks = BuildHooks::default();
+
+        let hook_runner = EbuildRunner::new(config, &vdb_guard);
+        hook_runner.run_pkg_merge_hook(
+            record,
+            repo_root,
+            &action.use_state,
+            rmerge_ebuild::EbuildPhase::Preinst,
+            "binary",
+            &replacing_vers,
+            &image_root,
+            &env_bz2,
+            None,
+            &bin_hooks,
+        )?;
+        if let (Some(old), Some(snap)) = (&replacing_pkg, &replacing_snap)
+            && let Err(e) = hook_runner.run_vdb_unmerge_hook_with_snapshot(
+                old,
+                snap,
+                rmerge_ebuild::EbuildPhase::Prerm,
+                &new_pvr,
+                &bin_hooks,
+            )
+        {
+            emit_line(
+                exec_ui.multi,
+                opts.quiet,
+                &format!(
+                    "  {} pkg_prerm {}: {e}",
+                    style_err("[!]", Style::new().yellow().bold()),
+                    old.cpv
+                ),
+            );
+        }
+
         let rep = merge_image(
             &image_root,
             record,
             Some(&ebuild_path),
             &action.use_state,
             &env_bz2,
-            replacing,
+            replacing_pkg.as_ref(),
             config,
             &vdb_guard,
         )?;
         *vdb_guard = Vdb::load(&config.paths.vdb_dir())?;
+
+        let post_runner = EbuildRunner::new(config, &vdb_guard);
+        if let (Some(old), Some(snap)) = (&replacing_pkg, &replacing_snap)
+            && let Err(e) = post_runner.run_vdb_unmerge_hook_with_snapshot(
+                old,
+                snap,
+                rmerge_ebuild::EbuildPhase::Postrm,
+                &new_pvr,
+                &bin_hooks,
+            )
+        {
+            emit_line(
+                exec_ui.multi,
+                opts.quiet,
+                &format!(
+                    "  {} pkg_postrm {}: {e}",
+                    style_err("[!]", Style::new().yellow().bold()),
+                    old.cpv
+                ),
+            );
+        }
+        if let Err(e) = post_runner.run_pkg_merge_hook(
+            record,
+            repo_root,
+            &action.use_state,
+            rmerge_ebuild::EbuildPhase::Postinst,
+            "binary",
+            &replacing_vers,
+            &image_root,
+            &env_bz2,
+            None,
+            &bin_hooks,
+        ) {
+            emit_line(
+                exec_ui.multi,
+                opts.quiet,
+                &format!(
+                    "  {} pkg_postinst {}: {e}",
+                    style_err("[!]", Style::new().yellow().bold()),
+                    record.cpv
+                ),
+            );
+        }
         rep
     };
 

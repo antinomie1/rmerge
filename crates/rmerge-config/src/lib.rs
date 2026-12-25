@@ -906,6 +906,9 @@ fn parse_emerge_default_opts(opts: &str) -> EmergeDefaultOpts {
             {
                 out.jobs = Some(n);
                 tokens.next();
+            } else {
+                // Bare `--jobs` / `-j` means use all available CPUs (same as CLI `-j`).
+                out.jobs = Some(0);
             }
         } else if let Some(v) = tok.strip_prefix("-j") {
             out.jobs = v.parse().ok();
@@ -952,6 +955,8 @@ fn parse_emerge_default_opts(opts: &str) -> EmergeDefaultOpts {
             }
         } else if matches!(tok, "--quiet-build" | "--quiet-build=y") {
             out.quiet_build = true;
+        } else if tok == "--quiet-build=n" {
+            out.quiet_build = false;
         } else if matches!(tok, "--ask" | "-a") {
             out.ask = true;
         } else if matches!(tok, "--verbose" | "-v") {

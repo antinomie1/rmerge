@@ -2,7 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use rmerge_config::{EffectiveUse, PortageConfig};
-use rmerge_repo::{ContentEntry, EbuildRecord};
+use rmerge_pms::{Atom, SlotDep};
+use rmerge_repo::{ContentEntry, EbuildRecord, Vdb};
 
 use crate::MergeError;
 use crate::elf::ElfScanReport;
@@ -16,6 +17,7 @@ pub fn write_vdb_atomic(
     ebuild_source: Option<&Path>,
     eff_use: &EffectiveUse,
     config: &PortageConfig,
+    vdb: &Vdb,
     contents: &[ContentEntry],
     elf: &ElfScanReport,
     env_bz2: &[u8],
@@ -99,15 +101,20 @@ pub fn write_vdb_atomic(
         write_line("DEFINED_PHASES", &phases_str)?;
     }
 
-    for (name, val) in [
-        ("DEPEND", &record.meta.depend),
-        ("RDEPEND", &record.meta.rdepend),
-        ("BDEPEND", &record.meta.bdepend),
-        ("IDEPEND", &record.meta.idepend),
-        ("PDEPEND", &record.meta.pdepend),
+    for (name, val, bind_subslots) in [
+        ("DEPEND", &record.meta.depend, true),
+        ("RDEPEND", &record.meta.rdepend, true),
+        ("BDEPEND", &record.meta.bdepend, false),
+        ("IDEPEND", &record.meta.idepend, true),
+        ("PDEPEND", &record.meta.pdepend, false),
     ] {
         if !val.is_empty() {
-            write_line(name, val)?;
+            if bind_subslots && val.contains('=') {
+                let bound = bind_subslot_operators(val, vdb);
+                write_line(name, &bound)?;
+            } else {
+                write_line(name, val)?;
+            }
         }
     }
 
@@ -183,4 +190,36 @@ pub fn write_vdb_atomic(
     }
 
     Ok(())
+}
+
+/// Rewrites PMS EAPI 5+ `:=` and `:slot=` subslot operators in a dependency string into
+/// concrete `:slot/subslot=` bindings against the currently installed packages in `vdb`.
+fn bind_subslot_operators(raw: &str, vdb: &Vdb) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for (idx, tok) in raw.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if tok.contains(':')
+            && tok.contains('=')
+            && !matches!(tok, "(" | ")" | "||" | "^^" | "??")
+            && !tok.ends_with('?')
+            && let Ok(mut atom) = tok.parse::<Atom>()
+            && !atom.is_blocker()
+            && atom.slot.as_ref().is_some_and(SlotDep::triggers_rebuild)
+            && let Some(inst) = vdb.find_matching(&atom).into_iter().next()
+        {
+            atom.slot = Some(SlotDep::Exact {
+                slot: inst.slot.slot.clone(),
+                subslot: Some(compact_str::CompactString::new(
+                    inst.slot.effective_subslot(),
+                )),
+                rebuild: true,
+            });
+            out.push_str(&atom.to_string());
+            continue;
+        }
+        out.push_str(tok);
+    }
+    out
 }

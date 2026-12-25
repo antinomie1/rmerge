@@ -166,6 +166,13 @@ impl Text {
         self.pick("up to date", "已是最新")
     }
 
+    pub const fn binpkg_fallback_to_source(self) -> &'static str {
+        self.pick(
+            "binpkg unavailable, falling back to source build",
+            "二进制包不可用，回退至源码构建",
+        )
+    }
+
     pub fn format_active_jobs(self, count: usize) -> String {
         match self.lang {
             Lang::EnUs => format!("{count} active"),

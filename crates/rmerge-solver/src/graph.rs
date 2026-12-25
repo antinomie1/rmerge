@@ -5,7 +5,7 @@ use compact_str::CompactString;
 use indexmap::IndexMap;
 use rmerge_config::PortageConfig;
 use rmerge_pms::dep::{DepNode, flatten_active_items, parse_dep_expr};
-use rmerge_pms::{Atom, Cpv, Slot};
+use rmerge_pms::{Atom, Cpv, Slot, SlotDep};
 use rmerge_repo::{BinHostIndex, InstalledPkg, Vdb};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -131,6 +131,12 @@ pub(crate) fn build_merge_plan(
         );
     }
 
+    // 1a. PMS EAPI 5+ subslot rebuild (`:=`): when a planned upgrade changes a package's subslot,
+    //     automatically schedule installed VDB dependents bound to the old subslot for rebuild.
+    if !opts.nodeps && !opts.empty_tree {
+        schedule_subslot_rebuilds(&mut actions_map, provider, config, vdb, opts);
+    }
+
     // 1b. Portage-compatible conflict-skip: if an update or `--newuse` rebuild would violate
     //     an already-installed dependent's `RDEPEND` (which the currently installed package
     //     satisfies), skip the conflicting update/rebuild and report it cleanly.
@@ -184,9 +190,28 @@ pub(crate) fn build_merge_plan(
 
     // 2. Build dependency edges among planned actions (excluding PDEPEND to break cycles cleanly).
     let active_pkgs: Vec<SolverPkg> = actions_map.keys().cloned().collect();
+    let cpv_to_pkg: FxHashMap<Cpv, SolverPkg> = actions_map
+        .iter()
+        .map(|(pkg, act)| (act.cpv.clone(), pkg.clone()))
+        .collect();
     let mut in_degree: FxHashMap<SolverPkg, usize> =
         active_pkgs.iter().map(|p| (p.clone(), 0)).collect();
     let mut dependents: FxHashMap<SolverPkg, Vec<SolverPkg>> = FxHashMap::default();
+
+    // Seed DAG edges from any pre-populated `build_deps` (e.g. subslot `:=` rebuilds).
+    for (pkg, act) in &actions_map {
+        for dep_cpv in &act.build_deps {
+            if let Some(dep_pkg) = cpv_to_pkg.get(dep_cpv)
+                && dep_pkg != pkg
+            {
+                *in_degree.entry(pkg.clone()).or_insert(0) += 1;
+                dependents
+                    .entry(dep_pkg.clone())
+                    .or_default()
+                    .push(pkg.clone());
+            }
+        }
+    }
 
     for pkg in &active_pkgs {
         let Some(&ver_idx) = solution.get(pkg) else {
@@ -385,15 +410,13 @@ fn prune_conflicting_rebuilds(
                 if dependent.cpv == old_inst.cpv || dependent.cpv == action.cpv {
                     continue;
                 }
-                // If `dependent` itself is being upgraded/reinstalled in `actions_map` to a
-                // different version, its new planned RDEPEND is checked below instead.
+                // If `dependent` itself is being upgraded/rebuilt in `actions_map`, its fresh
+                // ebuild RDEPEND (rather than stale VDB bound subslot) governs compatibility.
                 let dep_slot_key = SolverPkg::Slot {
                     key: dependent.cpv.key(),
                     slot: dependent.slot.slot.clone(),
                 };
-                if let Some(dep_action) = actions_map.get(&dep_slot_key)
-                    && dep_action.cpv != dependent.cpv
-                {
+                if actions_map.contains_key(&dep_slot_key) {
                     continue;
                 }
 
@@ -571,4 +594,142 @@ fn atom_matches_state(
         }
     }
     true
+}
+
+/// Automatically schedules rebuilds for installed VDB packages whose bound `:slot/subslot=`
+/// `RDEPEND` is invalidated by a planned subslot transition (PMS EAPI 5+ `:=` operator).
+fn schedule_subslot_rebuilds(
+    actions_map: &mut IndexMap<SolverPkg, PlannedAction>,
+    provider: &GentooProvider<'_>,
+    config: &PortageConfig,
+    vdb: &Vdb,
+    opts: &SolveOptions,
+) {
+    let subslot_changes: Vec<(CompactString, &InstalledPkg, Cpv, Slot, CompactString)> =
+        actions_map
+            .values()
+            .filter_map(|action| {
+                let old_cpv = action.replacing.as_ref()?;
+                let old_inst = vdb.get_cpv(old_cpv)?;
+                if old_inst.slot.effective_subslot() == action.slot.effective_subslot() {
+                    return None;
+                }
+                Some((
+                    action.cpv.key(),
+                    old_inst,
+                    action.cpv.clone(),
+                    action.slot.clone(),
+                    action.repo.clone(),
+                ))
+            })
+            .collect();
+
+    if subslot_changes.is_empty() {
+        return;
+    }
+
+    let mut to_add: Vec<(SolverPkg, PlannedAction)> = Vec::new();
+    for inst in &vdb.packages {
+        if inst.rdepend.is_empty() || !inst.rdepend.contains('=') {
+            continue;
+        }
+        let dep_pkg_key = SolverPkg::Slot {
+            key: inst.cpv.key(),
+            slot: inst.slot.slot.clone(),
+        };
+        if actions_map.contains_key(&dep_pkg_key) {
+            continue;
+        }
+
+        let mut triggering_cpvs = Vec::new();
+        for (lib_key, old_lib, new_lib_cpv, new_lib_slot, new_lib_repo) in &subslot_changes {
+            if !inst.rdepend.contains(lib_key.as_str()) {
+                continue;
+            }
+            if let Ok(ast) = parse_dep_expr(&inst.rdepend) {
+                let mut active = Vec::new();
+                flatten_active_items(&ast, |f| inst.use_flags.contains(f), &mut active);
+                let broken_subslot = active.iter().any(|atom| {
+                    !atom.is_blocker()
+                        && atom.key() == *lib_key
+                        && matches!(
+                            atom.slot,
+                            Some(SlotDep::Exact {
+                                subslot: Some(_),
+                                rebuild: true,
+                                ..
+                            })
+                        )
+                        && atom.matches_pkg(&old_lib.cpv, &old_lib.slot, Some(&old_lib.repository))
+                        && !atom.matches_pkg(new_lib_cpv, new_lib_slot, Some(new_lib_repo))
+                });
+                if broken_subslot {
+                    triggering_cpvs.push(new_lib_cpv.clone());
+                }
+            }
+        }
+
+        if triggering_cpvs.is_empty() {
+            continue;
+        }
+        // Find the same installed version (or newest unmasked in same slot) in RepoIndex.
+        let candidate = provider
+            .index
+            .versions_for(&inst.cpv.key())
+            .find(|r| r.cpv == inst.cpv && r.meta.slot.slot == inst.slot.slot)
+            .or_else(|| {
+                provider.index.versions_for(&inst.cpv.key()).find(|r| {
+                    r.meta.slot.slot == inst.slot.slot
+                        && !config.is_masked(&r.cpv, &r.meta.slot, Some(&r.repo))
+                        && config.is_keyword_accepted(
+                            &r.cpv,
+                            &r.meta.slot,
+                            Some(&r.repo),
+                            &r.meta.keywords,
+                        )
+                })
+            });
+        let Some(rec) = candidate else {
+            continue;
+        };
+        if opts
+            .exclude
+            .iter()
+            .any(|a| a.matches_pkg(&rec.cpv, &rec.meta.slot, Some(&rec.repo)))
+        {
+            continue;
+        }
+        let eff_use = config.effective_use(
+            &rec.cpv,
+            &rec.meta.slot,
+            Some(&rec.repo),
+            &rec.meta.iuse,
+            &rec.meta.keywords,
+        );
+        let kind = match rec.cpv.version.cmp(&inst.cpv.version) {
+            Ordering::Greater => ActionKind::Upgrade,
+            Ordering::Less => ActionKind::Downgrade,
+            Ordering::Equal => ActionKind::Reinstall,
+        };
+        to_add.push((
+            dep_pkg_key,
+            PlannedAction {
+                cpv: rec.cpv.clone(),
+                repo: rec.repo.clone(),
+                slot: rec.meta.slot.clone(),
+                kind,
+                replacing: Some(inst.cpv.clone()),
+                use_state: eff_use,
+                iuse: rec.meta.iuse.clone(),
+                old_use: Some(inst.use_flags.clone()),
+                is_binpkg: false,
+                binpkg_repo: None,
+                build_deps: triggering_cpvs,
+            },
+        ));
+    }
+
+    for (k, act) in to_add {
+        actions_map.entry(k).or_insert(act);
+    }
 }

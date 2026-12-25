@@ -493,9 +493,80 @@ fn eval_ebuild_metadata_bash(
 set +e
 EAPI=0
 INHERITED=""
-_E_IUSE="" _E_DEPEND="" _E_RDEPEND="" _E_BDEPEND="" _E_IDEPEND="" _E_PDEPEND="" _E_REQUIRED_USE="" _E_RESTRICT="" _E_PROPERTIES=""
-EXPORT_FUNCTIONS() { :; }
+_E_IUSE="" _E_DEPEND="" _E_RDEPEND="" _E_BDEPEND="" _E_IDEPEND="" _E_PDEPEND="" _E_REQUIRED_USE="" _E_SRC_URI="" _E_LICENSE="" _E_RESTRICT="" _E_PROPERTIES=""
+EXPORT_FUNCTIONS() {
+    local fn
+    for fn in "$@"; do
+        eval "${fn}() { ${ECLASS}_${fn} \"\$@\"; }"
+    done
+}
 has() { local n="$1"; shift; local x; for x in "$@"; do [[ "$x" == "$n" ]] && return 0; done; return 1; }
+use() { return 1; }
+in_iuse() { return 1; }
+_rmerge_ver_split() {
+    local v="$1"
+    _vcomps=("") _vseps=("")
+    if [[ "$v" =~ ^([^0-9A-Za-z]*)(.*)$ ]]; then
+        _vseps[0]="${BASH_REMATCH[1]}"; v="${BASH_REMATCH[2]}"
+    fi
+    while [[ -n "$v" ]]; do
+        if [[ "$v" =~ ^([0-9]+|[A-Za-z]+)([^0-9A-Za-z]*)(.*)$ ]]; then
+            _vcomps+=("${BASH_REMATCH[1]}"); _vseps+=("${BASH_REMATCH[2]}"); v="${BASH_REMATCH[3]}"
+        else
+            break
+        fi
+    done
+}
+_rmerge_parse_ver_range() {
+    local range="$1" max="$2"
+    if [[ "$range" == *-* ]]; then
+        _vstart="${range%-*}"; _vend="${range#*-}"
+        [[ -z "$_vstart" ]] && _vstart=1; [[ -z "$_vend" ]] && _vend="$max"
+    else
+        _vstart="$range"; _vend="$range"
+    fi
+}
+ver_cut() {
+    local range="$1" ver="${2:-${PV}}"
+    local -a _vcomps=() _vseps=()
+    local _vstart=0 _vend=0
+    _rmerge_ver_split "$ver"
+    local n=$(( ${#_vcomps[@]} - 1 ))
+    _rmerge_parse_ver_range "$range" "$n"
+    local out="" i
+    if (( _vstart == 0 )); then out+="${_vseps[0]}"; _vstart=1; fi
+    for (( i = _vstart; i <= _vend && i <= n; i++ )); do
+        (( i < 1 )) && continue
+        out+="${_vcomps[i]}"
+        if (( i < _vend && i < n )); then out+="${_vseps[i]}"
+        elif (( i == n && _vend > n )); then out+="${_vseps[n]}"; fi
+    done
+    printf '%s\n' "$out"
+}
+ver_rs() {
+    local -a args=("$@")
+    local ver="${PV}"
+    if (( ${#args[@]} % 2 == 1 )); then
+        ver="${args[${#args[@]}-1]}"; unset 'args[${#args[@]}-1]'
+    fi
+    local -a _vcomps=() _vseps=()
+    local _vstart=0 _vend=0
+    _rmerge_ver_split "$ver"
+    local n=$(( ${#_vcomps[@]} - 1 ))
+    local idx=0 range repl i
+    while (( idx + 1 < ${#args[@]} )); do
+        range="${args[idx]}"; repl="${args[idx+1]}"; idx=$(( idx + 2 ))
+        _rmerge_parse_ver_range "$range" "$n"
+        for (( i = _vstart; i <= _vend && i <= n; i++ )); do
+            (( i < 0 )) && continue
+            if (( (i == 0 || i == n) )) && [[ -z "${_vseps[i]}" ]]; then continue; fi
+            _vseps[i]="$repl"
+        done
+    done
+    local out="${_vseps[0]}"
+    for (( i = 1; i <= n; i++ )); do out+="${_vcomps[i]}${_vseps[i]}"; done
+    printf '%s\n' "$out"
+}
 inherit() {
     local ec dir found IFS=':'
     local -a dirs=(${RMERGE_ECLASS_DIRS:-})
@@ -509,8 +580,8 @@ inherit() {
         [[ -n "$found" ]] || continue
         local ECLASS="$ec"
         INHERITED="${INHERITED:+$INHERITED }${ec}"
-        local _sav_iuse="${IUSE:-}" _sav_dep="${DEPEND:-}" _sav_rdep="${RDEPEND:-}" _sav_bdep="${BDEPEND:-}" _sav_idep="${IDEPEND:-}" _sav_pdep="${PDEPEND:-}" _sav_req="${REQUIRED_USE:-}" _sav_res="${RESTRICT:-}" _sav_prop="${PROPERTIES:-}"
-        IUSE="" DEPEND="" RDEPEND="" BDEPEND="" IDEPEND="" PDEPEND="" REQUIRED_USE="" RESTRICT="" PROPERTIES=""
+        local _sav_iuse="${IUSE:-}" _sav_dep="${DEPEND:-}" _sav_rdep="${RDEPEND:-}" _sav_bdep="${BDEPEND:-}" _sav_idep="${IDEPEND:-}" _sav_pdep="${PDEPEND:-}" _sav_req="${REQUIRED_USE:-}" _sav_uri="${SRC_URI:-}" _sav_lic="${LICENSE:-}" _sav_res="${RESTRICT:-}" _sav_prop="${PROPERTIES:-}"
+        IUSE="" DEPEND="" RDEPEND="" BDEPEND="" IDEPEND="" PDEPEND="" REQUIRED_USE="" SRC_URI="" LICENSE="" RESTRICT="" PROPERTIES=""
         source "$found" 2>/dev/null
         [[ -n "${IUSE:-}" ]] && _E_IUSE="${_E_IUSE:+$_E_IUSE }${IUSE}"
         [[ -n "${DEPEND:-}" ]] && _E_DEPEND="${_E_DEPEND:+$_E_DEPEND }${DEPEND}"
@@ -519,9 +590,16 @@ inherit() {
         [[ -n "${IDEPEND:-}" ]] && _E_IDEPEND="${_E_IDEPEND:+$_E_IDEPEND }${IDEPEND}"
         [[ -n "${PDEPEND:-}" ]] && _E_PDEPEND="${_E_PDEPEND:+$_E_PDEPEND }${PDEPEND}"
         [[ -n "${REQUIRED_USE:-}" ]] && _E_REQUIRED_USE="${_E_REQUIRED_USE:+$_E_REQUIRED_USE }${REQUIRED_USE}"
-        [[ -n "${RESTRICT:-}" ]] && _E_RESTRICT="${_E_RESTRICT:+$_E_RESTRICT }${RESTRICT}"
-        [[ -n "${PROPERTIES:-}" ]] && _E_PROPERTIES="${_E_PROPERTIES:+$_E_PROPERTIES }${PROPERTIES}"
-        IUSE="${_sav_iuse}" DEPEND="${_sav_dep}" RDEPEND="${_sav_rdep}" BDEPEND="${_sav_bdep}" IDEPEND="${_sav_idep}" PDEPEND="${_sav_pdep}" REQUIRED_USE="${_sav_req}" RESTRICT="${_sav_res}" PROPERTIES="${_sav_prop}"
+        [[ -n "${SRC_URI:-}" ]] && _E_SRC_URI="${_E_SRC_URI:+$_E_SRC_URI }${SRC_URI}"
+        [[ -n "${LICENSE:-}" ]] && _E_LICENSE="${_E_LICENSE:+$_E_LICENSE }${LICENSE}"
+        if [[ "${EAPI:-0}" -ge 8 ]]; then
+            [[ -n "${RESTRICT:-}" ]] && _E_RESTRICT="${_E_RESTRICT:+$_E_RESTRICT }${RESTRICT}"
+            [[ -n "${PROPERTIES:-}" ]] && _E_PROPERTIES="${_E_PROPERTIES:+$_E_PROPERTIES }${PROPERTIES}"
+        else
+            [[ -n "${RESTRICT:-}" ]] && _E_RESTRICT="${RESTRICT}"
+            [[ -n "${PROPERTIES:-}" ]] && _E_PROPERTIES="${PROPERTIES}"
+        fi
+        IUSE="${_sav_iuse}" DEPEND="${_sav_dep}" RDEPEND="${_sav_rdep}" BDEPEND="${_sav_bdep}" IDEPEND="${_sav_idep}" PDEPEND="${_sav_pdep}" REQUIRED_USE="${_sav_req}" SRC_URI="${_sav_uri}" LICENSE="${_sav_lic}" RESTRICT="${_sav_res}" PROPERTIES="${_sav_prop}"
     done
 }
 source "$1" 2>/dev/null
@@ -532,11 +610,27 @@ BDEPEND="${_E_BDEPEND:+$_E_BDEPEND }${BDEPEND:-}"
 IDEPEND="${_E_IDEPEND:+$_E_IDEPEND }${IDEPEND:-}"
 PDEPEND="${_E_PDEPEND:+$_E_PDEPEND }${PDEPEND:-}"
 REQUIRED_USE="${_E_REQUIRED_USE:+$_E_REQUIRED_USE }${REQUIRED_USE:-}"
-RESTRICT="${_E_RESTRICT:+$_E_RESTRICT }${RESTRICT:-}"
-PROPERTIES="${_E_PROPERTIES:+$_E_PROPERTIES }${PROPERTIES:-}"
-for k in EAPI SLOT DESCRIPTION HOMEPAGE LICENSE KEYWORDS IUSE DEPEND RDEPEND BDEPEND IDEPEND PDEPEND REQUIRED_USE SRC_URI RESTRICT PROPERTIES; do
-    v="${!k}"
+SRC_URI="${_E_SRC_URI:+$_E_SRC_URI }${SRC_URI:-}"
+LICENSE="${_E_LICENSE:+$_E_LICENSE }${LICENSE:-}"
+if [[ "${EAPI:-0}" -ge 8 ]]; then
+    RESTRICT="${_E_RESTRICT:+$_E_RESTRICT }${RESTRICT:-}"
+    PROPERTIES="${_E_PROPERTIES:+$_E_PROPERTIES }${PROPERTIES:-}"
+else
+    [[ -z "${RESTRICT:-}" ]] && RESTRICT="${_E_RESTRICT}"
+    [[ -z "${PROPERTIES:-}" ]] && PROPERTIES="${_E_PROPERTIES}"
+fi
+DEFINED_PHASES=""
+for _ph in pretend nofetch setup unpack prepare configure compile test install preinst postinst prerm postrm config info; do
+    if declare -F "pkg_${_ph}" >/dev/null 2>&1 || declare -F "src_${_ph}" >/dev/null 2>&1; then
+        DEFINED_PHASES="${DEFINED_PHASES:+$DEFINED_PHASES }${_ph}"
+    fi
+done
+[[ -z "${DEFINED_PHASES}" ]] && DEFINED_PHASES="-"
+for k in EAPI SLOT DESCRIPTION HOMEPAGE LICENSE KEYWORDS IUSE DEPEND RDEPEND BDEPEND IDEPEND PDEPEND REQUIRED_USE SRC_URI RESTRICT PROPERTIES DEFINED_PHASES INHERIT; do
+    if [[ "$k" == "INHERIT" ]]; then v="${INHERITED}"; else v="${!k}"; fi
     v="${v//$'\n'/ }"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
     printf '%s=%s\n' "$k" "$v"
 done
 "#;

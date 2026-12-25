@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
-use rmerge_pms::{Atom, Eapi};
+use rmerge_pms::{Atom, Cpv, Eapi};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::shell_vars;
@@ -28,6 +28,8 @@ pub struct ProfileStack {
     pub package_use_stable_force: Vec<AtomRule>,
     pub use_stable: FxHashSet<CompactString>,
     pub package_use_stable: Vec<AtomRule>,
+    /// Legacy PMS Section 5.2.6 `package.provided` entries (EAPI < 7).
+    pub package_provided: Vec<Cpv>,
 }
 
 impl ProfileStack {
@@ -121,6 +123,11 @@ impl ProfileStack {
             let pkg_use_stable = dir.join("package.use.stable");
             if pkg_use_stable.exists() {
                 parse_atom_values_file(&pkg_use_stable, &mut stack.package_use_stable)?;
+            }
+
+            let pkg_provided = dir.join("package.provided");
+            if pkg_provided.exists() {
+                apply_package_provided_path(&pkg_provided, &mut stack.package_provided)?;
             }
         }
 
@@ -225,6 +232,30 @@ fn apply_atom_mask_path(path: &Path, masks: &mut Vec<Atom>) -> Result<(), Config
         masks.retain(|a| !removed.contains(a));
     }
     masks.extend(added);
+    Ok(())
+}
+
+fn apply_package_provided_path(path: &Path, provided: &mut Vec<Cpv>) -> Result<(), ConfigError> {
+    let files = collect_config_files(path)?;
+    for file in files {
+        let content =
+            fs::read_to_string(&file).map_err(|source| ConfigError::Io { path: file, source })?;
+        for line in content.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(neg) = line.strip_prefix('-') {
+                if let Ok(cpv) = neg.parse::<Cpv>() {
+                    provided.retain(|p| p != &cpv);
+                }
+            } else if let Ok(cpv) = line.parse::<Cpv>()
+                && !provided.contains(&cpv)
+            {
+                provided.push(cpv);
+            }
+        }
+    }
     Ok(())
 }
 

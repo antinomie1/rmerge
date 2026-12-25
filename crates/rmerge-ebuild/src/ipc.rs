@@ -23,6 +23,16 @@ pub struct IpcServer {
 
 impl IpcServer {
     pub fn start(sock_path: &Path, vdb: &Vdb) -> Result<Self, EbuildError> {
+        Self::start_with_broot(sock_path, vdb, None)
+    }
+
+    /// Starts an IPC server answering both target `ROOT` (`-r`/`-d`) and optional host `BROOT`
+    /// (`-b`/`--host-root`) `has_version` / `best_version` queries.
+    pub fn start_with_broot(
+        sock_path: &Path,
+        vdb: &Vdb,
+        broot_vdb: Option<&Vdb>,
+    ) -> Result<Self, EbuildError> {
         let _ = fs::remove_file(sock_path);
         let listener = UnixListener::bind(sock_path).map_err(|source| EbuildError::Io {
             path: sock_path.to_path_buf(),
@@ -34,6 +44,7 @@ impl IpcServer {
 
         // Snapshot minimal VDB entries for lock-free reads on the IPC thread.
         let snapshot = Vdb::from_packages(vdb.packages.clone());
+        let broot_snapshot = broot_vdb.map(|b| Vdb::from_packages(b.packages.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
 
@@ -41,7 +52,7 @@ impl IpcServer {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = handle_client(stream, &snapshot);
+                        let _ = handle_client(stream, &snapshot, broot_snapshot.as_ref());
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -69,7 +80,7 @@ impl Drop for IpcServer {
     }
 }
 
-fn handle_client(stream: UnixStream, vdb: &Vdb) -> std::io::Result<()> {
+fn handle_client(stream: UnixStream, vdb: &Vdb, broot_vdb: Option<&Vdb>) -> std::io::Result<()> {
     // Prevent a stalled peer from ever blocking `IpcServer::drop()` thread join.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -79,7 +90,27 @@ fn handle_client(stream: UnixStream, vdb: &Vdb) -> std::io::Result<()> {
     reader.read_line(&mut line)?;
     let trimmed = line.trim();
 
-    if let Some(atom_str) = trimmed.strip_prefix("HAS_VERSION ") {
+    if let Some(atom_str) = trimmed.strip_prefix("HAS_VERSION_BROOT ") {
+        let target_vdb = broot_vdb.unwrap_or(vdb);
+        let found = atom_str
+            .parse::<Atom>()
+            .is_ok_and(|a| !target_vdb.find_matching(&a).is_empty());
+        writer.write_all(if found { b"OK 1\n" } else { b"OK 0\n" })?;
+    } else if let Some(atom_str) = trimmed.strip_prefix("BEST_VERSION_BROOT ") {
+        let target_vdb = broot_vdb.unwrap_or(vdb);
+        let best = atom_str
+            .parse::<Atom>()
+            .ok()
+            .and_then(|a| {
+                target_vdb
+                    .find_matching(&a)
+                    .into_iter()
+                    .next()
+                    .map(|p| p.cpv.to_string())
+            })
+            .unwrap_or_default();
+        writeln!(writer, "OK {best}")?;
+    } else if let Some(atom_str) = trimmed.strip_prefix("HAS_VERSION ") {
         let found = atom_str
             .parse::<Atom>()
             .is_ok_and(|a| !vdb.find_matching(&a).is_empty());

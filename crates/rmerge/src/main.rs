@@ -8,7 +8,10 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use rmerge_config::{PortageConfig, PortagePaths};
-use rmerge_ebuild::{IpcClient, SandboxPolicy, apply_sandbox_and_exec};
+use rmerge_ebuild::{
+    BuildHooks, EbuildPhase, EbuildRunner, IpcClient, SandboxPolicy, VdbHookSnapshot,
+    apply_sandbox_and_exec,
+};
 use rmerge_fetch::{
     BinHostSyncStatus, DownloadOptions, SyncOptions, sync_binhost_indexes, sync_repositories,
 };
@@ -268,10 +271,14 @@ enum Commands {
 #[derive(Debug, Subcommand)]
 enum HelperCmd {
     HasVersion {
+        #[arg(long = "root-mode", default_value = "r")]
+        root_mode: String,
         #[arg(allow_hyphen_values = true)]
         atom: String,
     },
     BestVersion {
+        #[arg(long = "root-mode", default_value = "r")]
+        root_mode: String,
         #[arg(allow_hyphen_values = true)]
         atom: String,
     },
@@ -447,10 +454,10 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     let effective_keep_going = parse_yn(cli.keep_going.as_deref()).unwrap_or(defaults.keep_going);
     let effective_quiet_build =
         parse_yn(cli.quiet_build.as_deref()).unwrap_or(defaults.quiet_build);
-    let effective_jobs = match cli.jobs {
+    let effective_jobs = match cli.jobs.or(defaults.jobs) {
         Some(0) => std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
         Some(n) => n.max(1),
-        None => defaults.jobs.unwrap_or(1).max(1),
+        None => 1,
     };
     let effective_load = cli.load_average.or(defaults.load_average);
     let default_fetch = if config.has_feature("parallel-fetch") {
@@ -770,12 +777,35 @@ fn run_depclean(
     let mut world_changed = false;
     for cpv in &plan.removable {
         if let Some(pkg) = vdb.get_cpv(cpv).cloned() {
+            let snap = VdbHookSnapshot::capture(&pkg);
+            let pre_runner = EbuildRunner::new(config, &vdb);
+            if let Err(e) = pre_runner.run_vdb_unmerge_hook_with_snapshot(
+                &pkg,
+                &snap,
+                EbuildPhase::Prerm,
+                "",
+                &BuildHooks::default(),
+            ) && !cli.quiet
+            {
+                ui::print_warn(&format!("pkg_prerm {}: {e}", pkg.cpv));
+            }
             let report = unmerge_package(&pkg, config, &vdb).map_err(|e| e.to_string())?;
             let files = t.format_removed_files(report.removed_files);
             ui::print_removed(&report.cpv.to_string(), Some(&files));
             // Refresh in-memory VDB immediately so subsequent unmerges in the same depclean
             // batch do not falsely preserve shared libraries of already-removed dependents.
             vdb.packages.retain(|p| p.cpv != *cpv);
+            let post_runner = EbuildRunner::new(config, &vdb);
+            if let Err(e) = post_runner.run_vdb_unmerge_hook_with_snapshot(
+                &pkg,
+                &snap,
+                EbuildPhase::Postrm,
+                "",
+                &BuildHooks::default(),
+            ) && !cli.quiet
+            {
+                ui::print_warn(&format!("pkg_postrm {}: {e}", pkg.cpv));
+            }
             if deselect && world.remove(&cpv.key()) {
                 world_changed = true;
             }
@@ -880,10 +910,33 @@ fn run_unmerge(
 
     for cpv in &to_remove {
         if let Some(pkg) = vdb.get_cpv(cpv).cloned() {
+            let snap = VdbHookSnapshot::capture(&pkg);
+            let pre_runner = EbuildRunner::new(config, &vdb);
+            if let Err(e) = pre_runner.run_vdb_unmerge_hook_with_snapshot(
+                &pkg,
+                &snap,
+                EbuildPhase::Prerm,
+                "",
+                &BuildHooks::default(),
+            ) && !cli.quiet
+            {
+                ui::print_warn(&format!("pkg_prerm {}: {e}", pkg.cpv));
+            }
             let report = unmerge_package(&pkg, config, &vdb).map_err(|e| e.to_string())?;
             let files = t.format_removed_files(report.removed_files);
             ui::print_removed(&report.cpv.to_string(), Some(&files));
             vdb.packages.retain(|p| p.cpv != *cpv);
+            let post_runner = EbuildRunner::new(config, &vdb);
+            if let Err(e) = post_runner.run_vdb_unmerge_hook_with_snapshot(
+                &pkg,
+                &snap,
+                EbuildPhase::Postrm,
+                "",
+                &BuildHooks::default(),
+            ) && !cli.quiet
+            {
+                ui::print_warn(&format!("pkg_postrm {}: {e}", pkg.cpv));
+            }
             if deselect && world.remove(&cpv.key()) {
                 world_changed = true;
             }
@@ -897,26 +950,30 @@ fn run_unmerge(
 
 fn run_helper(cmd: &HelperCmd) -> ExitCode {
     match cmd {
-        HelperCmd::HasVersion { atom } => {
+        HelperCmd::HasVersion { root_mode, atom } => {
             let Ok(sock) = std::env::var("RMERGE_IPC_SOCK") else {
                 return ExitCode::FAILURE;
             };
-            match IpcClient::query(
-                PathBuf::from(sock).as_path(),
-                &format!("HAS_VERSION {atom}"),
-            ) {
+            let prefix = if root_mode == "b" {
+                "HAS_VERSION_BROOT"
+            } else {
+                "HAS_VERSION"
+            };
+            match IpcClient::query(PathBuf::from(sock).as_path(), &format!("{prefix} {atom}")) {
                 Ok(resp) if resp == "OK 1" => ExitCode::SUCCESS,
                 _ => ExitCode::FAILURE,
             }
         }
-        HelperCmd::BestVersion { atom } => {
+        HelperCmd::BestVersion { root_mode, atom } => {
             let Ok(sock) = std::env::var("RMERGE_IPC_SOCK") else {
                 return ExitCode::FAILURE;
             };
-            match IpcClient::query(
-                PathBuf::from(sock).as_path(),
-                &format!("BEST_VERSION {atom}"),
-            ) {
+            let prefix = if root_mode == "b" {
+                "BEST_VERSION_BROOT"
+            } else {
+                "BEST_VERSION"
+            };
+            match IpcClient::query(PathBuf::from(sock).as_path(), &format!("{prefix} {atom}")) {
                 Ok(resp) => {
                     if let Some(cpv) = resp.strip_prefix("OK ")
                         && !cpv.is_empty()

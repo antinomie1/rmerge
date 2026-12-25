@@ -201,6 +201,7 @@ pub fn merge_image(
         ebuild_source,
         eff_use,
         config,
+        vdb,
         &contents,
         &elf_report,
         env_bz2,

@@ -306,7 +306,7 @@ impl<'a> GentooProvider<'a> {
             if !atom.matches_pkg(&rec.cpv, &rec.meta.slot, Some(&rec.repo)) {
                 continue;
             }
-            if !atom_use_deps_match(atom, rec, &pool.effective_uses[i], parent_use) {
+            if !atom_use_deps_match(atom, rec, &pool.effective_uses[i], parent_use, self.config) {
                 continue;
             }
             matching = matching.union(&Ranges::singleton(i as u32));
@@ -360,6 +360,17 @@ impl<'a> GentooProvider<'a> {
         for node in nodes {
             match node {
                 DepNode::Item(atom) => {
+                    // Honor legacy profile `package.provided` (PMS Section 5.2.6).
+                    if !atom.is_blocker()
+                        && self
+                            .config
+                            .profile
+                            .package_provided
+                            .iter()
+                            .any(|cpv| atom.matches_pkg(cpv, &rmerge_pms::Slot::default(), None))
+                    {
+                        continue;
+                    }
                     // When not updating, an installed package that already satisfies a dependency
                     // atom (even if its exact version was removed from the ebuild tree) must not
                     // trigger an unsolicited upgrade.
@@ -660,6 +671,7 @@ fn atom_use_deps_match(
     target: &EbuildRecord,
     target_use: &EffectiveUse,
     parent_use: Option<&EffectiveUse>,
+    config: &PortageConfig,
 ) -> bool {
     if atom.use_deps.is_empty() {
         return true;
@@ -669,7 +681,8 @@ fn atom_use_deps_match(
             .meta
             .iuse
             .iter()
-            .any(|f| f.trim_start_matches(['+', '-']) == ud.flag.as_str());
+            .any(|f| f.trim_start_matches(['+', '-']) == ud.flag.as_str())
+            || config.implicit_iuse.contains(ud.flag.as_str());
         let target_state = in_iuse.then(|| target_use.is_enabled(&ud.flag));
         let parent_enabled = parent_use.is_some_and(|pu| pu.is_enabled(&ud.flag));
         if !ud.is_satisfied(target_state, parent_enabled) {

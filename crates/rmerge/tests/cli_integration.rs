@@ -696,3 +696,148 @@ src_install() {
             .contains("COMPILE_STDOUT_MARKER_42")
     );
 }
+
+#[test]
+fn cli_pms_lifecycle_hooks_pretend_preinst_postinst_prerm_postrm() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("var/db/repos/hookrepo");
+    let trace_file = root.join("hook_trace.log");
+
+    write_file(
+        &root.join("etc/portage/repos.conf/hookrepo.conf"),
+        &format!(
+            "[DEFAULT]\nmain-repo = hookrepo\n\n[hookrepo]\nlocation = {}\n",
+            repo.display()
+        ),
+    );
+    write_file(
+        &root.join("etc/portage/make.conf"),
+        &format!(
+            "ACCEPT_KEYWORDS=\"amd64\"\nFEATURES=\"-sandbox\"\nPORTAGE_TMPDIR=\"{}\"\nDISTDIR=\"{}\"\nPKGDIR=\"{}\"\n",
+            root.join("var/tmp").display(),
+            root.join("var/cache/distfiles").display(),
+            root.join("var/cache/binpkgs").display(),
+        ),
+    );
+
+    let make_ebuild = |ver: &str| {
+        format!(
+            r#"EAPI=9
+SLOT="0"
+KEYWORDS="amd64"
+
+pkg_pretend() {{
+    printf 'pretend:{ver}:%s\n' "${{MERGE_TYPE}}" >> "{trace}"
+}}
+src_unpack() {{ mkdir -p "${{S}}"; }}
+src_install() {{
+    insinto /etc
+    newins - hookver <<<"{ver}"
+}}
+pkg_preinst() {{
+    printf 'preinst:{ver}:%s:%s\n' "${{MERGE_TYPE}}" "${{REPLACING_VERSIONS}}" >> "{trace}"
+}}
+pkg_postinst() {{
+    local vr="no"
+    ver_replacing -lt 2.0 && vr="lt2"
+    printf 'postinst:{ver}:%s:%s:%s\n' "${{MERGE_TYPE}}" "${{REPLACING_VERSIONS}}" "${{vr}}" >> "{trace}"
+}}
+pkg_prerm() {{
+    printf 'prerm:{ver}:%s\n' "${{REPLACED_BY_VERSION}}" >> "{trace}"
+}}
+pkg_postrm() {{
+    printf 'postrm:{ver}:%s\n' "${{REPLACED_BY_VERSION}}" >> "{trace}"
+}}
+"#,
+            trace = trace_file.display()
+        )
+    };
+
+    for ver in ["1.0", "2.0"] {
+        write_file(
+            &repo.join(format!("metadata/md5-cache/app-misc/hookpkg-{ver}")),
+            "EAPI=9\nSLOT=0\nKEYWORDS=amd64\nDEFINED_PHASES=install postinst postrm preinst prerm pretend unpack\n",
+        );
+        write_file(
+            &repo.join(format!("app-misc/hookpkg/hookpkg-{ver}.ebuild")),
+            &make_ebuild(ver),
+        );
+    }
+
+    let root_str = root.to_string_lossy().into_owned();
+
+    // 1. Install 1.0
+    let inst1 = Command::new(rmerge_bin())
+        .args([
+            "--root",
+            &root_str,
+            "--config-root",
+            &root_str,
+            "-q",
+            "=app-misc/hookpkg-1.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inst1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&inst1.stderr)
+    );
+
+    // 2. Upgrade 1.0 -> 2.0
+    let inst2 = Command::new(rmerge_bin())
+        .args([
+            "--root",
+            &root_str,
+            "--config-root",
+            &root_str,
+            "-q",
+            "=app-misc/hookpkg-2.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inst2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&inst2.stderr)
+    );
+
+    // 3. Unmerge 2.0
+    let unm = Command::new(rmerge_bin())
+        .args([
+            "--root",
+            &root_str,
+            "--config-root",
+            &root_str,
+            "-q",
+            "-C",
+            "app-misc/hookpkg",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        unm.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&unm.stderr)
+    );
+
+    let trace = fs::read_to_string(&trace_file).unwrap();
+    let lines: Vec<&str> = trace.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "pretend:1.0:source",
+            "preinst:1.0:source:",
+            "postinst:1.0:source::no",
+            "pretend:2.0:source",
+            "preinst:2.0:source:1.0",
+            "prerm:1.0:2.0",
+            "postrm:1.0:2.0",
+            "postinst:2.0:source:1.0:lt2",
+            "prerm:2.0:",
+            "postrm:2.0:",
+        ],
+        "unexpected lifecycle hook trace:\n{trace}"
+    );
+}
