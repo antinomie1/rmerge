@@ -5,7 +5,9 @@ use std::path::Path;
 
 use crate::ConfigError;
 
-/// Incremental Portage variables that append rather than overwrite across profile layers.
+/// Incremental Portage variables that accumulate across configuration layers
+/// (`make.globals` -> profile `make.defaults` -> `make.conf` -> process environment),
+/// while still following normal shell overwrite semantics within a single file.
 const INCREMENTAL_VARS: &[&str] = &[
     "USE",
     "USE_EXPAND",
@@ -14,20 +16,44 @@ const INCREMENTAL_VARS: &[&str] = &[
     "USE_EXPAND_UNPREFIXED",
     "ACCEPT_KEYWORDS",
     "ACCEPT_LICENSE",
+    "ACCEPT_PROPERTIES",
+    "ACCEPT_RESTRICT",
     "FEATURES",
+    "INSTALL_MASK",
     "CONFIG_PROTECT",
     "CONFIG_PROTECT_MASK",
+    "COLLISION_IGNORE",
+    "UNINSTALL_IGNORE",
     "IUSE_IMPLICIT",
     "PROFILE_ONLY_VARIABLES",
     "ENV_UNSET",
 ];
 
-/// Parses a `make.conf` or `make.defaults` file into `vars`, handling quotes,
-/// backslash line continuations, `${VAR}` expansion, and `source`.
+/// Parses a `make.conf` or `make.defaults` file into `vars` using standard shell
+/// assignment semantics (later assignments in the same file overwrite earlier ones).
 pub fn load_file_into<S: BuildHasher>(
     path: &Path,
     vars: &mut HashMap<String, String, S>,
 ) -> Result<(), ConfigError> {
+    if path.is_dir() {
+        let mut entries: Vec<std::path::PathBuf> = fs::read_dir(path)
+            .map_err(|source| ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                p.is_file() && !name.starts_with('.') && !name.ends_with('~')
+            })
+            .collect();
+        entries.sort();
+        for entry in entries {
+            load_file_into(&entry, vars)?;
+        }
+        return Ok(());
+    }
     let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
@@ -35,11 +61,32 @@ pub fn load_file_into<S: BuildHasher>(
     parse_str_into(&raw, path.parent(), vars, false)
 }
 
-/// Same as `load_file_into`, but uses PMS profile incremental stacking for `make.defaults`.
+/// Loads a configuration layer (`make.globals`, profile `make.defaults`, or `make.conf`)
+/// into `vars`: within the file, later assignments overwrite earlier ones (standard shell
+/// semantics), and at the layer boundary Portage `INCREMENTAL_VARS` accumulate over prior layers.
 pub fn load_profile_defaults_into<S: BuildHasher>(
     path: &Path,
     vars: &mut HashMap<String, String, S>,
 ) -> Result<(), ConfigError> {
+    if path.is_dir() {
+        let mut entries: Vec<std::path::PathBuf> = fs::read_dir(path)
+            .map_err(|source| ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                p.is_file() && !name.starts_with('.') && !name.ends_with('~')
+            })
+            .collect();
+        entries.sort();
+        for entry in entries {
+            load_profile_defaults_into(&entry, vars)?;
+        }
+        return Ok(());
+    }
     let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
@@ -53,8 +100,24 @@ pub fn parse_str_into<S: BuildHasher>(
     vars: &mut HashMap<String, String, S>,
     incremental_mode: bool,
 ) -> Result<(), ConfigError> {
+    // Snapshot prior layer values of incremental variables so accumulation happens cleanly
+    // at file/layer boundaries rather than duplicating multiple assignments within one file.
+    let prior_incremental: Vec<(&str, String)> = if incremental_mode {
+        INCREMENTAL_VARS
+            .iter()
+            .filter_map(|&k| {
+                vars.get(k)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| (k, v.clone()))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let joined = join_continuations(raw);
     let mut lines = joined.lines().peekable();
+    let mut modified_in_file: Vec<String> = Vec::new();
 
     while let Some(line) = lines.next() {
         let trimmed = strip_comment_unquoted(line).trim();
@@ -103,17 +166,25 @@ pub fn parse_str_into<S: BuildHasher>(
         let val_clean = strip_comment_unquoted(&val_buf).trim();
 
         let val = eval_value(val_clean, vars);
-        if incremental_mode
-            && INCREMENTAL_VARS.contains(&key)
-            && let Some(prev) = vars.get(key)
-            && !prev.is_empty()
-            && !val.is_empty()
-        {
-            let merged = format!("{prev} {val}");
-            vars.insert(key.to_owned(), merged);
-            continue;
+        if incremental_mode && !modified_in_file.iter().any(|k| k == key) {
+            modified_in_file.push(key.to_owned());
         }
         vars.insert(key.to_owned(), val);
+    }
+
+    if incremental_mode {
+        for (key, prev) in prior_incremental {
+            if !modified_in_file.iter().any(|k| k == key) {
+                continue;
+            }
+            if let Some(cur) = vars.get(key) {
+                if cur.is_empty() {
+                    vars.insert(key.to_owned(), prev);
+                } else if !cur.starts_with(&prev) {
+                    vars.insert(key.to_owned(), format!("{prev} {cur}"));
+                }
+            }
+        }
     }
 
     Ok(())

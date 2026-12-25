@@ -96,13 +96,33 @@ impl<'a> GentooProvider<'a> {
                 return Err(SolverError::PackageNotFound(atom.to_string()));
             }
             let any_usable = matching.iter().any(|r| {
-                !config.is_masked(&r.cpv, &r.meta.slot, Some(&r.repo))
-                    && config.is_keyword_accepted(
+                if config.is_masked(&r.cpv, &r.meta.slot, Some(&r.repo))
+                    || !config.is_keyword_accepted(
                         &r.cpv,
                         &r.meta.slot,
                         Some(&r.repo),
                         &r.meta.keywords,
                     )
+                {
+                    return false;
+                }
+                if r.meta.license.is_empty() || vdb.get_cpv(&r.cpv).is_some() {
+                    return true;
+                }
+                let eff = config.effective_use(
+                    &r.cpv,
+                    &r.meta.slot,
+                    Some(&r.repo),
+                    &r.meta.iuse,
+                    &r.meta.keywords,
+                );
+                config.is_license_accepted(
+                    &r.cpv,
+                    &r.meta.slot,
+                    Some(&r.repo),
+                    &r.meta.license,
+                    &eff,
+                )
             });
             if !any_usable {
                 if !vdb.find_matching(atom).is_empty() && opts.update {
@@ -178,14 +198,34 @@ impl<'a> GentooProvider<'a> {
             .index
             .versions_for(key)
             .filter(|r| {
-                r.meta.slot.slot == *slot
-                    && !self.config.is_masked(&r.cpv, &r.meta.slot, Some(&r.repo))
-                    && self.config.is_keyword_accepted(
+                if r.meta.slot.slot != *slot
+                    || self.config.is_masked(&r.cpv, &r.meta.slot, Some(&r.repo))
+                    || !self.config.is_keyword_accepted(
                         &r.cpv,
                         &r.meta.slot,
                         Some(&r.repo),
                         &r.meta.keywords,
                     )
+                {
+                    return false;
+                }
+                if r.meta.license.is_empty() || self.vdb.get_cpv(&r.cpv).is_some() {
+                    return true;
+                }
+                let eff = self.config.effective_use(
+                    &r.cpv,
+                    &r.meta.slot,
+                    Some(&r.repo),
+                    &r.meta.iuse,
+                    &r.meta.keywords,
+                );
+                self.config.is_license_accepted(
+                    &r.cpv,
+                    &r.meta.slot,
+                    Some(&r.repo),
+                    &r.meta.license,
+                    &eff,
+                )
             })
             .collect();
 
@@ -668,6 +708,27 @@ fn collect_unmask_suggestions(
                 cpv: rec.cpv.clone(),
                 detail: format!("={} {kw}", rec.cpv),
             });
+        } else if !rec.meta.license.is_empty() {
+            let eff = config.effective_use(
+                &rec.cpv,
+                &rec.meta.slot,
+                Some(&rec.repo),
+                &rec.meta.iuse,
+                &rec.meta.keywords,
+            );
+            if !config.is_license_accepted(
+                &rec.cpv,
+                &rec.meta.slot,
+                Some(&rec.repo),
+                &rec.meta.license,
+                &eff,
+            ) {
+                out.push(UnmaskSuggestion {
+                    kind: SuggestionKind::License,
+                    cpv: rec.cpv.clone(),
+                    detail: format!("={} {}", rec.cpv, rec.meta.license),
+                });
+            }
         }
     }
     out

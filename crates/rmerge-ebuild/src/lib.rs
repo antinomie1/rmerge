@@ -173,6 +173,7 @@ pub struct EbuildRunner<'a> {
     pub vdb: &'a Vdb,
     pub rmerge_bin: PathBuf,
     pub enable_sandbox: bool,
+    pub enable_network_sandbox: bool,
 }
 
 impl<'a> EbuildRunner<'a> {
@@ -182,7 +183,8 @@ impl<'a> EbuildRunner<'a> {
             config,
             vdb,
             rmerge_bin,
-            enable_sandbox: !config.has_feature("-sandbox"),
+            enable_sandbox: config.has_feature("sandbox"),
+            enable_network_sandbox: config.has_feature("network-sandbox"),
         }
     }
 
@@ -311,7 +313,7 @@ impl<'a> EbuildRunner<'a> {
         let mut cmd = if self.enable_sandbox && phase.is_sandboxed() {
             let mut c = Command::new(&self.rmerge_bin);
             c.arg("__sandbox-exec");
-            if phase.is_network_isolated() {
+            if self.enable_network_sandbox && phase.is_network_isolated() {
                 c.arg("--net-isolate");
             }
             c.arg("--rw").arg(&dirs.base);
@@ -324,6 +326,16 @@ impl<'a> EbuildRunner<'a> {
             c.arg("-c").arg(&bash_cmd);
             c
         };
+
+        // Export all configured `make.conf` / profile variables first (including `LC_MESSAGES`,
+        // `COMMON_FLAGS`, `CFLAGS`, `CXXFLAGS`, `FCFLAGS`, `FFLAGS`, `LDFLAGS`, `MAKEOPTS`,
+        // `VIDEO_CARDS`, `L10N`, `LIBDIR_*`, `CHOST_*`, `MULTILIB_ABIS`, etc.), then apply
+        // authoritative PMS Section 11.1 phase variables on top.
+        for (k, v) in &self.config.vars {
+            if !k.is_empty() && k != "PATH" {
+                cmd.env(k, v);
+            }
+        }
 
         // Populate standard PMS Section 11.1 environment variables.
         let p = record.cpv.p();
@@ -386,45 +398,6 @@ impl<'a> EbuildRunner<'a> {
                     .join("patches")
                     .join(record.cpv.category.as_str()),
             );
-
-        // Pass compiler, multilib ABI/LIBDIR, and profile variables from PortageConfig.
-        for (k, v) in &self.config.vars {
-            let export = matches!(
-                k.as_str(),
-                "CFLAGS"
-                    | "CXXFLAGS"
-                    | "FCFLAGS"
-                    | "FFLAGS"
-                    | "LDFLAGS"
-                    | "MAKEOPTS"
-                    | "CHOST"
-                    | "CBUILD"
-                    | "CTARGET"
-                    | "CC"
-                    | "CXX"
-                    | "AR"
-                    | "RANLIB"
-                    | "NM"
-                    | "PKG_CONFIG"
-                    | "MULTILIB_ABIS"
-                    | "DEFAULT_ABI"
-                    | "ABI"
-                    | "SYMLINK_LIB"
-                    | "IUSE_IMPLICIT"
-                    | "USE_EXPAND"
-                    | "USE_EXPAND_IMPLICIT"
-                    | "USE_EXPAND_UNPREFIXED"
-                    | "USE_EXPAND_HIDDEN"
-            ) || k.starts_with("LIBDIR_")
-                || k.starts_with("CHOST_")
-                || k.starts_with("CFLAGS_")
-                || k.starts_with("CXXFLAGS_")
-                || k.starts_with("LDFLAGS_")
-                || k.starts_with("ABI_");
-            if export {
-                cmd.env(k, v);
-            }
-        }
 
         cmd.current_dir(&dirs.work)
             .stdin(Stdio::null())

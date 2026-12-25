@@ -337,3 +337,32 @@ fn conflict_report_diagnoses_missing_use_and_required_use() {
         report.required_use_violations
     );
 }
+
+#[test]
+fn solver_enforces_accept_license_and_suggests_package_license() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("etc/portage")).unwrap();
+    std::fs::write(
+        root.join("etc/portage/make.conf"),
+        "ACCEPT_KEYWORDS=\"amd64\"\nACCEPT_LICENSE=\"-* MIT\"\n",
+    )
+    .unwrap();
+    let cfg = PortageConfig::load(PortagePaths::new(root, root)).unwrap();
+
+    let mut rec = make_record("app-misc/proprietary-1.0", "0", "", &[], "");
+    rec.meta.license = "Proprietary".to_owned();
+    let index = RepoIndex::from_records(vec![rec], &cfg);
+    let vdb = Vdb::default();
+    let target: Atom = "app-misc/proprietary".parse().unwrap();
+
+    let err = resolve(&[target], &cfg, &index, &vdb, &SolveOptions::default()).unwrap_err();
+    match err {
+        rmerge_solver::SolverError::AllMasked { suggestions, .. } => {
+            assert_eq!(suggestions.len(), 1);
+            assert_eq!(suggestions[0].kind, rmerge_solver::SuggestionKind::License);
+            assert!(suggestions[0].detail.contains("Proprietary"));
+        }
+        other => panic!("expected AllMasked with License suggestion, got {other:?}"),
+    }
+}

@@ -99,11 +99,17 @@ pub fn merge_image(
 
     let elf_report = scan_image_elfs(image_dir, &staged.files);
 
-    // 2. Collision protection check against VDB owners (excluding `replacing`).
-    if config.has_feature("collision-protect") || config.has_feature("protect-owned") {
+    // 2. Collision protection check against VDB owners (and unowned files under `collision-protect`),
+    //    honoring `COLLISION_IGNORE` from `make.conf` / `make.globals`.
+    let strict_collision = config.has_feature("collision-protect");
+    let protect_owned = config.has_feature("protect-owned");
+    if strict_collision || protect_owned {
         let owners = vdb.build_file_owners();
         for (rel, _, _, _) in &file_hashes {
             let abs = PathBuf::from("/").join(rel);
+            if config.is_collision_ignored(&abs) {
+                continue;
+            }
             if let Some(existing_owners) = owners.get(&abs) {
                 let conflict = existing_owners.iter().find(|owner| {
                     **owner != record.cpv && replacing.is_none_or(|r| r.cpv != **owner)
@@ -112,6 +118,14 @@ pub fn merge_image(
                     return Err(MergeError::Collision {
                         path: abs,
                         owner: other.to_string(),
+                    });
+                }
+            } else if strict_collision {
+                let live = root.join(rel);
+                if fs::symlink_metadata(&live).is_ok() {
+                    return Err(MergeError::Collision {
+                        path: abs,
+                        owner: "unowned file".to_owned(),
                     });
                 }
             }
@@ -195,12 +209,12 @@ pub fn merge_image(
         build_time,
     )?;
 
-    // 7. Remove obsolete files from the replaced package version (with preserved-libs check).
+    // 7. Remove obsolete files from the replaced package version (honoring `preserve-libs` & `UNINSTALL_IGNORE`).
     let mut preserved_libs = Vec::new();
     if let Some(old) = replacing
         && old.cpv != record.cpv
     {
-        preserved_libs = cleanup_replaced_files(old, &new_paths, root, vdb);
+        preserved_libs = cleanup_replaced_files(old, &new_paths, root, config, vdb);
         let _ = fs::remove_dir_all(&old.vdb_dir);
     }
 
@@ -229,7 +243,12 @@ pub fn unmerge_package(
     let root = &config.paths.root;
     let contents = pkg.read_contents()?;
 
-    let preserved = collect_needed_sonames(vdb, &pkg.cpv);
+    let keep_libs = config.has_feature("preserve-libs");
+    let preserved = if keep_libs {
+        collect_needed_sonames(vdb, &pkg.cpv)
+    } else {
+        FxHashSet::default()
+    };
     let mut preserved_libs = Vec::new();
     let mut removed_files = 0usize;
     let mut dirs = Vec::new();
@@ -238,7 +257,10 @@ pub fn unmerge_package(
         match entry {
             ContentEntry::Dir { path } => dirs.push(path.clone()),
             ContentEntry::Obj { path, .. } | ContentEntry::Sym { path, .. } => {
-                if is_preserved_soname(path, &preserved) {
+                if config.is_uninstall_ignored(path) {
+                    continue;
+                }
+                if keep_libs && is_preserved_soname(path, &preserved) {
                     preserved_libs.push(path.clone());
                     continue;
                 }
@@ -309,12 +331,18 @@ fn cleanup_replaced_files(
     old: &InstalledPkg,
     new_paths: &FxHashSet<PathBuf>,
     root: &Path,
+    config: &PortageConfig,
     vdb: &Vdb,
 ) -> Vec<PathBuf> {
     let Ok(old_contents) = old.read_contents() else {
         return Vec::new();
     };
-    let needed = collect_needed_sonames(vdb, &old.cpv);
+    let preserve_libs = config.has_feature("preserve-libs");
+    let needed = if preserve_libs {
+        collect_needed_sonames(vdb, &old.cpv)
+    } else {
+        FxHashSet::default()
+    };
     let mut preserved = Vec::new();
     let mut old_dirs = Vec::new();
 
@@ -322,10 +350,10 @@ fn cleanup_replaced_files(
         match entry {
             ContentEntry::Dir { path } => old_dirs.push(path),
             ContentEntry::Obj { path, .. } | ContentEntry::Sym { path, .. } => {
-                if new_paths.contains(&path) {
+                if new_paths.contains(&path) || config.is_uninstall_ignored(&path) {
                     continue;
                 }
-                if is_preserved_soname(&path, &needed) {
+                if preserve_libs && is_preserved_soname(&path, &needed) {
                     preserved.push(path);
                     continue;
                 }

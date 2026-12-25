@@ -50,6 +50,7 @@ pub struct UnmaskSuggestion {
 pub enum SuggestionKind {
     Keyword,
     Mask,
+    License,
     UseFlag,
 }
 

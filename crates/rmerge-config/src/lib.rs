@@ -16,9 +16,7 @@ use thiserror::Error;
 
 pub use license::LicenseGroups;
 pub use profile::ProfileStack;
-pub use repos_conf::{
-    BinRepoConfig, RepoConfig, ReposConfig, is_official_gentoo_host, prioritize_mirrors,
-};
+pub use repos_conf::{BinRepoConfig, RepoConfig, ReposConfig};
 pub use user_rules::{AtomRule, UserRules};
 
 /// Default CLI options parsed from `EMERGE_DEFAULT_OPTS` in `/etc/portage/make.conf`.
@@ -139,49 +137,121 @@ pub struct PortageConfig {
     pub license_groups: LicenseGroups,
     pub thirdparty_mirrors: FxHashMap<CompactString, Vec<String>>,
     pub features: FxHashSet<CompactString>,
+    /// Features explicitly disabled via `-<feature>` (e.g. `-sandbox`, `-binpkg-request-signature`).
+    pub disabled_features: FxHashSet<CompactString>,
     pub emerge_defaults: EmergeDefaultOpts,
     pub install_mask: Vec<String>,
     pub config_protect: Vec<String>,
     pub config_protect_mask: Vec<String>,
+    pub collision_ignore: Vec<String>,
+    pub uninstall_ignore: Vec<String>,
     pub distdir: PathBuf,
     pub pkgdir: PathBuf,
     pub tmpdir: PathBuf,
 }
 
 impl PortageConfig {
-    /// Loads full Portage configuration from `paths`.
+    /// Loads full Portage configuration from `paths` strictly following Portage's layering order:
+    /// `make.globals` -> profile `make.defaults` -> `/etc/portage/make.conf` -> process environment.
     pub fn load(paths: PortagePaths) -> Result<Self, ConfigError> {
         let repos = ReposConfig::load(&paths)?;
         let profile = ProfileStack::load(&paths, &repos)?;
 
-        // Start from profile make.defaults, then layer /etc/portage/make.conf incrementally.
-        // Track which variables were explicitly set by the user in make.conf / environment.
-        let mut vars = profile.vars.clone();
+        // Layer 1: `/usr/share/portage/config/make.globals` (or standard Portage defaults in minimal roots).
+        let mut vars: FxHashMap<String, String> = FxHashMap::default();
+        let make_globals = paths
+            .config_root
+            .join("usr/share/portage/config/make.globals");
+        if make_globals.is_file() {
+            shell_vars::load_profile_defaults_into(&make_globals, &mut vars)?;
+        } else {
+            // Minimal test/chroot root without Portage installed: seed essential defaults.
+            vars.insert(
+                "FEATURES".to_owned(),
+                "binpkg-multi-instance parallel-fetch preserve-libs protect-owned sandbox network-sandbox"
+                    .to_owned(),
+            );
+            vars.insert("CONFIG_PROTECT".to_owned(), "/etc".to_owned());
+            vars.insert("CONFIG_PROTECT_MASK".to_owned(), "/etc/env.d".to_owned());
+            vars.insert(
+                "COLLISION_IGNORE".to_owned(),
+                "/lib/modules/* *.py[co] *$py.class".to_owned(),
+            );
+            vars.insert("UNINSTALL_IGNORE".to_owned(), "/lib/modules/*".to_owned());
+        }
+
+        // Layer 2: Profile `make.defaults` stacked incrementally on top of `make.globals`.
+        for (k, v) in &profile.vars {
+            if matches!(
+                k.as_str(),
+                "USE"
+                    | "USE_EXPAND"
+                    | "USE_EXPAND_HIDDEN"
+                    | "USE_EXPAND_IMPLICIT"
+                    | "USE_EXPAND_UNPREFIXED"
+                    | "ACCEPT_KEYWORDS"
+                    | "ACCEPT_LICENSE"
+                    | "ACCEPT_PROPERTIES"
+                    | "ACCEPT_RESTRICT"
+                    | "FEATURES"
+                    | "INSTALL_MASK"
+                    | "CONFIG_PROTECT"
+                    | "CONFIG_PROTECT_MASK"
+                    | "COLLISION_IGNORE"
+                    | "UNINSTALL_IGNORE"
+                    | "IUSE_IMPLICIT"
+                    | "PROFILE_ONLY_VARIABLES"
+                    | "ENV_UNSET"
+            ) && let Some(prev) = vars.get(k)
+                && !prev.is_empty()
+                && !v.is_empty()
+            {
+                vars.insert(k.clone(), format!("{prev} {v}"));
+            } else {
+                vars.insert(k.clone(), v.clone());
+            }
+        }
+
+        // Layer 3: `/etc/portage/make.conf` (file or directory), or legacy `/etc/make.conf`.
+        // Track which variables were explicitly set by the user in `make.conf` / environment.
         let mut user_vars = FxHashMap::default();
         let make_conf = paths.etc_portage().join("make.conf");
-        if make_conf.is_file() {
+        if make_conf.exists() {
             shell_vars::load_profile_defaults_into(&make_conf, &mut vars)?;
             let _ = shell_vars::load_file_into(&make_conf, &mut user_vars);
         } else {
             let legacy = paths.config_root.join("etc/make.conf");
-            if legacy.is_file() {
+            if legacy.exists() {
                 shell_vars::load_profile_defaults_into(&legacy, &mut vars)?;
                 let _ = shell_vars::load_file_into(&legacy, &mut user_vars);
             }
         }
 
-        // Apply incremental/override variables from process environment if set.
+        // Layer 4: Process environment overrides (incremental for Portage incremental vars).
         for key in [
             "USE",
             "ACCEPT_KEYWORDS",
             "ACCEPT_LICENSE",
+            "ACCEPT_PROPERTIES",
+            "ACCEPT_RESTRICT",
             "FEATURES",
             "INSTALL_MASK",
+            "CONFIG_PROTECT",
+            "CONFIG_PROTECT_MASK",
+            "COLLISION_IGNORE",
+            "UNINSTALL_IGNORE",
             "EMERGE_DEFAULT_OPTS",
             "GENTOO_MIRRORS",
             "PORTAGE_BINHOST",
+            "BINPKG_GPG_VERIFY_GPG_HOME",
             "BINPKG_GPG_VERIFY_GPG_DIR",
+            "BINPKG_COMPRESS",
             "MAKEOPTS",
+            "CFLAGS",
+            "CXXFLAGS",
+            "FCFLAGS",
+            "FFLAGS",
+            "LDFLAGS",
             "DISTDIR",
             "PKGDIR",
             "PORTAGE_TMPDIR",
@@ -192,8 +262,14 @@ impl PortageConfig {
                     "USE"
                         | "ACCEPT_KEYWORDS"
                         | "ACCEPT_LICENSE"
+                        | "ACCEPT_PROPERTIES"
+                        | "ACCEPT_RESTRICT"
                         | "FEATURES"
                         | "INSTALL_MASK"
+                        | "CONFIG_PROTECT"
+                        | "CONFIG_PROTECT_MASK"
+                        | "COLLISION_IGNORE"
+                        | "UNINSTALL_IGNORE"
                         | "EMERGE_DEFAULT_OPTS"
                 ) {
                     let prev = vars.get(key).cloned().unwrap_or_default();
@@ -305,31 +381,31 @@ impl PortageConfig {
             },
         );
 
-        let features = parse_incremental_set(vars.get("FEATURES").map_or("", String::as_str));
+        let (features, disabled_features) =
+            parse_incremental_set_with_negated(vars.get("FEATURES").map_or("", String::as_str));
 
         let mut install_mask: Vec<String> = vars
             .get("INSTALL_MASK")
             .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
             .unwrap_or_default();
-        if features.contains("nodoc") {
+        if features.contains("nodoc") && !install_mask.iter().any(|m| m == "/usr/share/doc") {
             install_mask.push("/usr/share/doc".to_owned());
         }
-        if features.contains("noman") {
+        if features.contains("noman") && !install_mask.iter().any(|m| m == "/usr/share/man") {
             install_mask.push("/usr/share/man".to_owned());
         }
-        if features.contains("noinfo") {
+        if features.contains("noinfo") && !install_mask.iter().any(|m| m == "/usr/share/info") {
             install_mask.push("/usr/share/info".to_owned());
         }
 
-        let config_protect: Vec<String> = vars.get("CONFIG_PROTECT").map_or_else(
-            || vec!["/etc".to_owned()],
-            |s| s.split_whitespace().map(ToOwned::to_owned).collect(),
-        );
-
-        let config_protect_mask: Vec<String> = vars
-            .get("CONFIG_PROTECT_MASK")
-            .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
-            .unwrap_or_default();
+        let config_protect =
+            parse_incremental_vec(vars.get("CONFIG_PROTECT").map_or("/etc", String::as_str));
+        let config_protect_mask =
+            parse_incremental_vec(vars.get("CONFIG_PROTECT_MASK").map_or("", String::as_str));
+        let collision_ignore =
+            parse_incremental_vec(vars.get("COLLISION_IGNORE").map_or("", String::as_str));
+        let uninstall_ignore =
+            parse_incremental_vec(vars.get("UNINSTALL_IGNORE").map_or("", String::as_str));
 
         let distdir = PathBuf::from(
             vars.get("DISTDIR")
@@ -360,10 +436,13 @@ impl PortageConfig {
             license_groups,
             thirdparty_mirrors,
             features,
+            disabled_features,
             emerge_defaults,
             install_mask,
             config_protect,
             config_protect_mask,
+            collision_ignore,
+            uninstall_ignore,
             distdir,
             pkgdir,
             tmpdir,
@@ -374,25 +453,33 @@ impl PortageConfig {
         self.features.contains(feat)
     }
 
+    /// Returns true if `-<feat>` was explicitly set in `FEATURES` (and not re-enabled afterwards).
+    pub fn is_feature_disabled(&self, feat: &str) -> bool {
+        self.disabled_features.contains(feat)
+    }
+
     pub fn var(&self, name: &str) -> Option<&str> {
         self.vars.get(name).map(String::as_str)
     }
 
-    /// Returns configured `GENTOO_MIRRORS` ordered with third-party/regional mirrors
-    /// prioritized ahead of official Gentoo hosts (`distfiles.gentoo.org`, `*.gentoo.org`).
+    /// Returns configured `GENTOO_MIRRORS` strictly in the exact order written in `make.conf`.
     pub fn gentoo_mirrors(&self) -> Vec<String> {
-        let raw: Vec<&str> = self
-            .vars
-            .get("GENTOO_MIRRORS")
-            .map(|s| s.split_whitespace().collect())
-            .unwrap_or_default();
-        prioritize_mirrors(&raw)
+        let mut out = Vec::new();
+        if let Some(raw) = self.vars.get("GENTOO_MIRRORS") {
+            for tok in raw.split_whitespace() {
+                if !out.iter().any(|x| x == tok) {
+                    out.push(tok.to_owned());
+                }
+            }
+        }
+        out
     }
 
     /// Directory containing `OpenPGP` keys for verifying signed GPKG binary packages.
     pub fn binpkg_gpg_dir(&self) -> PathBuf {
         self.vars
-            .get("BINPKG_GPG_VERIFY_GPG_DIR")
+            .get("BINPKG_GPG_VERIFY_GPG_HOME")
+            .or_else(|| self.vars.get("BINPKG_GPG_VERIFY_GPG_DIR"))
             .map_or_else(|| self.paths.etc_portage().join("gnupg"), PathBuf::from)
     }
 
@@ -551,6 +638,22 @@ impl PortageConfig {
         }
         self.license_groups
             .is_expr_accepted(license_expr, &tokens, |f| eff_use.is_enabled(f))
+    }
+
+    /// Returns true if `abs_path` matches any pattern in `COLLISION_IGNORE`.
+    pub fn is_collision_ignored(&self, abs_path: &Path) -> bool {
+        let p = abs_path.to_string_lossy();
+        self.collision_ignore
+            .iter()
+            .any(|pat| match_install_mask_pattern(pat, &p))
+    }
+
+    /// Returns true if `abs_path` matches any pattern in `UNINSTALL_IGNORE`.
+    pub fn is_uninstall_ignored(&self, abs_path: &Path) -> bool {
+        let p = abs_path.to_string_lossy();
+        self.uninstall_ignore
+            .iter()
+            .any(|pat| match_install_mask_pattern(pat, &p))
     }
 
     /// Checks whether an absolute logical path (e.g. `/usr/share/man/man1/foo.1`) is masked
@@ -878,16 +981,38 @@ fn parse_emerge_default_opts(opts: &str) -> EmergeDefaultOpts {
     out
 }
 
-fn parse_incremental_set(raw: &str) -> FxHashSet<CompactString> {
-    let mut set = FxHashSet::default();
+fn parse_incremental_set_with_negated(
+    raw: &str,
+) -> (FxHashSet<CompactString>, FxHashSet<CompactString>) {
+    let mut enabled = FxHashSet::default();
+    let mut disabled = FxHashSet::default();
     for tok in raw.split_whitespace() {
         if tok == "-*" {
-            set.clear();
+            enabled.clear();
+            disabled.clear();
         } else if let Some(neg) = tok.strip_prefix('-') {
-            set.remove(neg);
+            let c = CompactString::new(neg);
+            enabled.remove(&c);
+            disabled.insert(c);
         } else {
-            set.insert(CompactString::new(tok));
+            let c = CompactString::new(tok);
+            disabled.remove(&c);
+            enabled.insert(c);
         }
     }
-    set
+    (enabled, disabled)
+}
+
+fn parse_incremental_vec(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tok in raw.split_whitespace() {
+        if tok == "-*" {
+            out.clear();
+        } else if let Some(neg) = tok.strip_prefix('-') {
+            out.retain(|x| x != neg);
+        } else if !out.iter().any(|x| x == tok) {
+            out.push(tok.to_owned());
+        }
+    }
+    out
 }

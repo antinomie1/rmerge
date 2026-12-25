@@ -26,55 +26,23 @@ pub struct ReposConfig {
     pub repos: IndexMap<CompactString, RepoConfig>,
 }
 
-/// Returns true if `url` points at an official Gentoo / upstream host rather than a third-party mirror.
-pub fn is_official_gentoo_host(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .or_else(|| url.strip_prefix("rsync://"))
-        .or_else(|| url.strip_prefix("ftp://"))
-        .unwrap_or(url);
-    let host = rest
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    host == "gentoo.org"
-        || host.ends_with(".gentoo.org")
-        || host == "gentoozh.org"
-        || host.ends_with(".gentoozh.org")
-}
-
-/// Stable-sorts URIs so third-party/regional mirrors always take precedence over official hosts
-/// while preserving the user's configured order within each tier.
-pub fn prioritize_mirrors<S: AsRef<str>>(urls: &[S]) -> Vec<String> {
-    let mut mirrors = Vec::with_capacity(urls.len());
-    let mut official = Vec::new();
+/// Deduplicates URIs while strictly preserving the user's configured order.
+fn dedup_preserve_order<S: AsRef<str>>(urls: &[S]) -> Vec<String> {
+    let mut out = Vec::with_capacity(urls.len());
     for u in urls {
         let s = u.as_ref().trim();
-        if s.is_empty() {
-            continue;
-        }
-        if is_official_gentoo_host(s) {
-            if !official.iter().any(|x| x == s) {
-                official.push(s.to_owned());
-            }
-        } else if !mirrors.iter().any(|x| x == s) {
-            mirrors.push(s.to_owned());
+        if !s.is_empty() && !out.iter().any(|x| x == s) {
+            out.push(s.to_owned());
         }
     }
-    mirrors.extend(official);
-    mirrors
+    out
 }
 
 /// Binary repository configuration from `/etc/portage/binrepos.conf` or `PORTAGE_BINHOST`.
 #[derive(Debug, Clone)]
 pub struct BinRepoConfig {
     pub name: CompactString,
-    /// Ordered candidate sync URIs (third-party mirrors prioritized ahead of official URIs).
+    /// Ordered candidate sync URIs in the exact order configured by the user.
     pub sync_uris: Vec<String>,
     pub location: Option<PathBuf>,
     pub priority: i32,
@@ -83,54 +51,9 @@ pub struct BinRepoConfig {
 }
 
 impl BinRepoConfig {
-    /// Primary (highest-priority mirror) sync URI for this binrepo.
+    /// Primary sync URI for this binrepo.
     pub fn primary_uri(&self) -> &str {
         self.sync_uris.first().map_or("", String::as_str)
-    }
-
-    /// True if the primary sync URI is a third-party/regional mirror rather than official Gentoo.
-    pub fn is_mirror(&self) -> bool {
-        self.sync_uris
-            .first()
-            .is_some_and(|u| !is_official_gentoo_host(u))
-    }
-
-    /// Returns ordered candidate base URIs for this binrepo: configured `sync_uris` first
-    /// (already mirror-prioritized), plus automatic Gentoo mirror fallbacks (derived from
-    /// `GENTOO_MIRRORS`) when this binrepo serves a standard `/releases/.../binpackages/...` tree.
-    pub fn candidate_uris_with_mirrors(&self, gentoo_mirrors: &[String]) -> Vec<String> {
-        let mut out = self.sync_uris.clone();
-        let releases_suffix = self.sync_uris.iter().find_map(|u| {
-            let idx = u.find("/releases/")?;
-            let suffix = &u[idx..];
-            suffix.contains("/binpackages/").then_some(suffix)
-        });
-        if let Some(suffix) = releases_suffix {
-            let mut fallbacks = Vec::new();
-            for m in gentoo_mirrors {
-                let base = m.trim_end_matches('/');
-                // Skip overlay-only mirrors (e.g. gentoo-zh) that don't mirror Gentoo `/releases/`.
-                if base.contains("gentoo-zh") || base.contains("gentoozh") {
-                    continue;
-                }
-                let candidate = format!("{base}{suffix}");
-                if !out
-                    .iter()
-                    .any(|u| u.trim_end_matches('/') == candidate.trim_end_matches('/'))
-                {
-                    fallbacks.push(candidate);
-                }
-            }
-            for fb in prioritize_mirrors(&fallbacks) {
-                if !out
-                    .iter()
-                    .any(|u| u.trim_end_matches('/') == fb.trim_end_matches('/'))
-                {
-                    out.push(fb);
-                }
-            }
-        }
-        out
     }
 }
 
@@ -314,7 +237,7 @@ pub fn load_binrepos(
                 _ => {}
             }
         }
-        let sync_uris = prioritize_mirrors(&raw_uris);
+        let sync_uris = dedup_preserve_order(&raw_uris);
         if !sync_uris.is_empty() {
             let name = CompactString::new(&section);
             out.insert(
@@ -331,11 +254,11 @@ pub fn load_binrepos(
         }
     }
 
-    // Legacy `PORTAGE_BINHOST` from `make.conf` or environment (space-separated URIs).
+    // Legacy `PORTAGE_BINHOST` from `make.conf` or environment (exact configured order).
     if let Some(binhost_str) = portage_binhost {
         let raw_list: Vec<&str> = binhost_str.split_whitespace().collect();
-        let prioritized = prioritize_mirrors(&raw_list);
-        for (idx, uri) in prioritized.into_iter().enumerate() {
+        let ordered = dedup_preserve_order(&raw_list);
+        for (idx, uri) in ordered.into_iter().enumerate() {
             let already = out.values().any(|r| {
                 r.sync_uris
                     .iter()
@@ -351,8 +274,6 @@ pub fn load_binrepos(
                     name,
                     sync_uris: vec![uri],
                     location: None,
-                    // Legacy PORTAGE_BINHOST sits below explicit positive-priority binrepos
-                    // while still preferring mirrors over official hosts.
                     priority: -i32::try_from(idx).unwrap_or(1000) - 1,
                     verify_signature: default_verify_sig,
                     fetchcommand: default_fetchcommand.clone(),
@@ -361,12 +282,8 @@ pub fn load_binrepos(
         }
     }
 
-    // Sort by: (1) descending explicit priority, (2) third-party mirror before official Gentoo host.
-    out.sort_by(|_, a, _, b| {
-        b.priority
-            .cmp(&a.priority)
-            .then_with(|| b.is_mirror().cmp(&a.is_mirror()))
-    });
+    // Sort by descending explicit `priority` only, preserving configured order on equal priority.
+    out.sort_by(|_, a, _, b| b.priority.cmp(&a.priority));
     Ok(out)
 }
 

@@ -223,72 +223,112 @@ EMERGE_DEFAULT_OPTS="--jobs=4 --load-average=6.5 --ask --verbose --with-bdeps=y 
 }
 
 #[test]
-fn mirrors_prioritized_over_official_and_full_binrepos_config() {
+fn make_conf_strict_order_layering_globals_and_binrepos_parity() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let profile = root.join("var/db/repos/gentoo/profiles/test");
 
-    write(&profile.join("make.defaults"), "ARCH=\"amd64\"\n");
+    write(
+        &root.join("usr/share/portage/config/make.globals"),
+        "FEATURES=\"sandbox network-sandbox preserve-libs protect-owned parallel-fetch\"\n\
+GENTOO_MIRRORS=\"http://distfiles.gentoo.org\"\n\
+CONFIG_PROTECT=\"/etc\"\n\
+CONFIG_PROTECT_MASK=\"/etc/env.d\"\n\
+COLLISION_IGNORE=\"/lib/modules/*\"\n\
+UNINSTALL_IGNORE=\"/lib/modules/*\"\n\
+BINPKG_GPG_VERIFY_GPG_HOME=\"/etc/portage/gnupg\"\n",
+    );
+    write(
+        &profile.join("make.defaults"),
+        "ARCH=\"amd64\"\nLDFLAGS=\"-Wl,-O1 -Wl,--as-needed -Wl,-z,pack-relative-relocs\"\n",
+    );
     write(
         &root.join("usr/share/portage/config/binrepos.conf"),
         "[DEFAULT]\nverify-signature = true\n",
     );
     write(
         &root.join("etc/portage/binrepos.conf/bin.conf"),
-        "[official-bin]\n\
+        "[first-bin]\n\
 priority = 10\n\
-sync-uri = https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64/\n\
+sync-uri = https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64/ https://mirrors.bfsu.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64/\n\
 \n\
-[mirror-bin]\n\
+[second-bin]\n\
 priority = 10\n\
-sync-uri = https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64-v3/ https://mirrors.bfsu.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64-v3/\n\
+sync-uri = https://mirrors.ustc.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64-v3/\n\
 location = /var/cache/binhost/v3\n",
     );
     fs::create_dir_all(root.join("etc/portage")).unwrap();
     symlink(&profile, root.join("etc/portage/make.profile")).unwrap();
     write(
         &root.join("etc/portage/make.conf"),
-        r#"GENTOO_MIRRORS="https://distfiles.gentoo.org/ https://mirrors.ustc.edu.cn/gentoo/ https://distfiles.gentoozh.org https://mirror.nyist.edu.cn/gentoo-zh"
+        r#"COMMON_FLAGS="-O2 -march=native -pipe"
+CFLAGS="${COMMON_FLAGS}"
+LDFLAGS="${LDFLAGS} -Wl,-O1 -Wl,--as-needed"
+EMERGE_DEFAULT_OPTS="--jobs=4 --load-average=16 --quiet-build=y"
+EMERGE_DEFAULT_OPTS="--usepkg-exclude=dev-qt/* --getbinpkg-exclude=dev-qt/*"
+FEATURES="nodoc noinfo noman parallel-fetch parallel-install -sandbox"
+PORTAGE_TMPDIR="/var/tmp/portage"
+LC_MESSAGES=C.UTF-8
+GENTOO_MIRRORS="https://distfiles.gentoo.org/ https://mirrors.ustc.edu.cn/gentoo/ https://distfiles.gentoozh.org https://mirror.nyist.edu.cn/gentoo-zh"
 PORTAGE_BINHOST="https://distfiles.gentoo.org/bin/ https://mirrors.sjtug.sjtu.edu.cn/gentoo/bin/"
-EMERGE_DEFAULT_OPTS="--usepkg --binpkg-respect-use=n"
+FEATURES="${FEATURES} getbinpkg"
 "#,
     );
 
     let cfg = PortageConfig::load(PortagePaths::new(root, root)).unwrap();
 
-    // 1. Third-party mirrors prioritized ahead of official Gentoo / gentoozh hosts
+    // 1. GENTOO_MIRRORS preserves exact make.conf order verbatim (overrides make.globals)
     assert_eq!(
         cfg.gentoo_mirrors(),
         vec![
-            "https://mirrors.ustc.edu.cn/gentoo/",
-            "https://mirror.nyist.edu.cn/gentoo-zh",
             "https://distfiles.gentoo.org/",
+            "https://mirrors.ustc.edu.cn/gentoo/",
             "https://distfiles.gentoozh.org",
+            "https://mirror.nyist.edu.cn/gentoo-zh",
         ]
     );
 
-    // 2. Equal-priority binrepos put mirror ahead of official; multi-URI sync-uri puts mirror first
+    // 2. Equal-priority binrepos and multi-URI sync-uri preserve exact configured order
     let repo_names: Vec<&str> = cfg.binrepos.keys().map(CompactString::as_str).collect();
-    assert_eq!(repo_names[0], "mirror-bin");
-    assert_eq!(repo_names[1], "official-bin");
-    let mirror_bin = cfg.binrepos.get("mirror-bin").unwrap();
-    assert!(mirror_bin.verify_signature);
+    assert_eq!(repo_names[0], "first-bin");
+    assert_eq!(repo_names[1], "second-bin");
+    let first_bin = cfg.binrepos.get("first-bin").unwrap();
+    assert!(first_bin.verify_signature);
     assert_eq!(
-        mirror_bin.sync_uris,
+        first_bin.sync_uris,
         vec![
-            "https://mirrors.bfsu.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64-v3/",
-            "https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64-v3/",
+            "https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64/",
+            "https://mirrors.bfsu.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64/",
         ]
     );
 
-    // 3. Legacy PORTAGE_BINHOST synthesized with mirror first
+    // 3. Legacy PORTAGE_BINHOST preserves exact order
     let legacy = cfg.binrepos.get("portage-binhost-1").unwrap();
-    assert_eq!(
-        legacy.primary_uri(),
-        "https://mirrors.sjtug.sjtu.edu.cn/gentoo/bin/"
-    );
+    assert_eq!(legacy.primary_uri(), "https://distfiles.gentoo.org/bin/");
 
-    // 4. EMERGE_DEFAULT_OPTS binpkg flags
-    assert!(cfg.emerge_defaults.usepkg);
-    assert_eq!(cfg.emerge_defaults.binpkg_respect_use, Some(false));
+    // 4. FEATURES layers make.globals + make.conf cleanly; `-sandbox` actually disables sandbox
+    assert!(!cfg.has_feature("sandbox"));
+    assert!(cfg.is_feature_disabled("sandbox"));
+    assert!(cfg.has_feature("preserve-libs"));
+    assert!(cfg.has_feature("protect-owned"));
+    assert!(cfg.has_feature("getbinpkg"));
+    assert!(cfg.has_feature("nodoc"));
+    assert!(cfg.has_feature("parallel-fetch"));
+
+    // 5. Same-file EMERGE_DEFAULT_OPTS overwrite matches Portage shell semantics
+    assert_eq!(cfg.emerge_defaults.jobs, None);
+    assert!(!cfg.emerge_defaults.quiet_build);
+    assert_eq!(cfg.emerge_defaults.usepkg_exclude.len(), 1);
+    assert_eq!(cfg.emerge_defaults.getbinpkg_exclude.len(), 1);
+
+    // 6. LDFLAGS expands profile defaults, LC_MESSAGES & PORTAGE_TMPDIR match make.conf
+    assert_eq!(
+        cfg.var("LDFLAGS"),
+        Some("-Wl,-O1 -Wl,--as-needed -Wl,-z,pack-relative-relocs -Wl,-O1 -Wl,--as-needed")
+    );
+    assert_eq!(cfg.var("LC_MESSAGES"), Some("C.UTF-8"));
+    assert_eq!(cfg.tmpdir, Path::new("/var/tmp/portage"));
+    assert!(cfg.is_collision_ignored(Path::new("/lib/modules/6.12/foo.ko")));
+    assert!(cfg.is_uninstall_ignored(Path::new("/lib/modules/6.12/foo.ko")));
+    assert_eq!(cfg.binpkg_gpg_dir(), Path::new("/etc/portage/gnupg"));
 }

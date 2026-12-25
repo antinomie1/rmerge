@@ -134,8 +134,8 @@ struct Cli {
     load_average: Option<f64>,
 
     /// Maximum concurrent distfile downloads or repository sync workers
-    #[arg(long = "fetch-jobs", default_value_t = 4)]
-    fetch_jobs: usize,
+    #[arg(long = "fetch-jobs")]
+    fetch_jobs: Option<usize>,
 
     /// Parallel HTTP Range download threads per large file
     #[arg(long = "download-threads", default_value_t = 4)]
@@ -280,7 +280,7 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
             Commands::Sync { repo } => run_sync(
                 &config,
                 repo.as_deref(),
-                cli.fetch_jobs,
+                cli.fetch_jobs.unwrap_or(4),
                 cli.sync_timeout,
                 cli.quiet,
                 t,
@@ -308,15 +308,20 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         return run_sync(
             &config,
             None,
-            cli.fetch_jobs,
+            cli.fetch_jobs.unwrap_or(4),
             cli.sync_timeout,
             cli.quiet,
             t,
         );
     }
     if cli.sync_binhosts {
+        let default_fetch = if config.has_feature("parallel-fetch") {
+            4
+        } else {
+            1
+        };
         let dl_opts = DownloadOptions {
-            concurrent_files: cli.fetch_jobs.max(1),
+            concurrent_files: cli.fetch_jobs.unwrap_or(default_fetch).max(1),
             threads_per_file: cli.download_threads.max(1),
             show_progress: !cli.quiet,
             ..DownloadOptions::default()
@@ -391,9 +396,14 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     let effective_buildpkg = cli.buildpkg || defaults.buildpkg || config.has_feature("buildpkg");
     let effective_jobs = cli.jobs.or(defaults.jobs).unwrap_or(1).max(1);
     let effective_load = cli.load_average.or(defaults.load_average);
+    let default_fetch = if config.has_feature("parallel-fetch") {
+        4
+    } else {
+        1
+    };
 
     let download_opts = DownloadOptions {
-        concurrent_files: cli.fetch_jobs.max(1),
+        concurrent_files: cli.fetch_jobs.unwrap_or(default_fetch).max(1),
         threads_per_file: cli.download_threads.max(1),
         show_progress: !cli.quiet,
         ..DownloadOptions::default()

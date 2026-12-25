@@ -126,7 +126,7 @@ pub(crate) fn build_merge_plan(
     //     satisfies), skip the conflicting update/rebuild and report it cleanly.
     let skipped_conflicts = if !opts.empty_tree && (opts.update || opts.newuse || opts.changed_use)
     {
-        prune_conflicting_rebuilds(&mut actions_map, vdb)
+        prune_conflicting_rebuilds(&mut actions_map, solution, provider, vdb)
     } else {
         Vec::new()
     };
@@ -284,14 +284,23 @@ pub(crate) fn build_merge_plan(
     plan
 }
 
+struct PlannedRdep {
+    pkg: SolverPkg,
+    cpv: Cpv,
+    use_flags: FxHashSet<CompactString>,
+    ast: Vec<DepNode<Atom>>,
+}
+
 /// Checks every planned replacement against installed VDB `RDEPEND` constraints.
 /// Runs to a fixed point so cascading conflicts (e.g. `opam` skipped -> `cmdliner` skipped)
 /// are detected accurately just like Portage's backtracking skip logic.
 fn prune_conflicting_rebuilds(
     actions_map: &mut IndexMap<SolverPkg, PlannedAction>,
+    solution: &IndexMap<SolverPkg, u32>,
+    provider: &GentooProvider<'_>,
     vdb: &Vdb,
 ) -> Vec<SkippedConflict> {
-    // Fast pre-filter: only parse RDEPEND of VDB packages that mention at least one planned key.
+    // Fast pre-filter: only parse RDEPEND of VDB or planned packages that mention a planned key.
     let candidate_keys: Vec<CompactString> = actions_map
         .values()
         .filter(|a| a.replacing.is_some())
@@ -313,6 +322,28 @@ fn prune_conflicting_rebuilds(
         .filter_map(|p| Some((p, parse_dep_expr(&p.rdepend).ok()?)))
         .collect();
 
+    let planned_rdeps: Vec<PlannedRdep> = actions_map
+        .iter()
+        .filter_map(|(dep_pkg, dep_action)| {
+            let &ver_idx = solution.get(dep_pkg)?;
+            let (rec, _) = provider.get_record(dep_pkg, ver_idx)?;
+            if rec.meta.rdepend.is_empty()
+                || !candidate_keys
+                    .iter()
+                    .any(|k| rec.meta.rdepend.contains(k.as_str()))
+            {
+                return None;
+            }
+            let ast = parse_dep_expr(&rec.meta.rdepend).ok()?;
+            Some(PlannedRdep {
+                pkg: dep_pkg.clone(),
+                cpv: dep_action.cpv.clone(),
+                use_flags: dep_action.use_state.enabled.clone(),
+                ast,
+            })
+        })
+        .collect();
+
     let mut skipped = Vec::new();
 
     loop {
@@ -327,13 +358,14 @@ fn prune_conflicting_rebuilds(
             };
 
             let target_key = action.cpv.key();
+            let mut found_conflict: Option<SkippedConflict> = None;
 
             for &(dependent, ref dep_ast) in &vdb_rdeps {
                 if dependent.cpv == old_inst.cpv || dependent.cpv == action.cpv {
                     continue;
                 }
                 // If `dependent` itself is being upgraded/reinstalled in `actions_map` to a
-                // different version, skip checking its old VDB RDEPEND.
+                // different version, its new planned RDEPEND is checked below instead.
                 let dep_slot_key = SolverPkg::Slot {
                     key: dependent.cpv.key(),
                     slot: dependent.slot.slot.clone(),
@@ -346,7 +378,7 @@ fn prune_conflicting_rebuilds(
 
                 if let Some(broken_atom) = find_broken_rdep_atom(
                     dep_ast,
-                    dependent,
+                    &dependent.use_flags,
                     &target_key,
                     old_inst,
                     &action.cpv,
@@ -355,17 +387,45 @@ fn prune_conflicting_rebuilds(
                     &action.iuse,
                     &action.use_state.enabled,
                 ) {
-                    to_remove.push((
-                        pkg.clone(),
-                        SkippedConflict {
-                            candidate: action.cpv.clone(),
-                            installed: old_inst.cpv.clone(),
-                            required_by: dependent.cpv.clone(),
-                            atom: broken_atom,
-                        },
-                    ));
+                    found_conflict = Some(SkippedConflict {
+                        candidate: action.cpv.clone(),
+                        installed: old_inst.cpv.clone(),
+                        required_by: dependent.cpv.clone(),
+                        atom: broken_atom,
+                    });
                     break;
                 }
+            }
+
+            if found_conflict.is_none() {
+                for pr in &planned_rdeps {
+                    if &pr.pkg == pkg || !actions_map.contains_key(&pr.pkg) {
+                        continue;
+                    }
+                    if let Some(broken_atom) = find_broken_rdep_atom(
+                        &pr.ast,
+                        &pr.use_flags,
+                        &target_key,
+                        old_inst,
+                        &action.cpv,
+                        &action.slot,
+                        &action.repo,
+                        &action.iuse,
+                        &action.use_state.enabled,
+                    ) {
+                        found_conflict = Some(SkippedConflict {
+                            candidate: action.cpv.clone(),
+                            installed: old_inst.cpv.clone(),
+                            required_by: pr.cpv.clone(),
+                            atom: broken_atom,
+                        });
+                        break;
+                    }
+                }
+            }
+
+            if let Some(conflict) = found_conflict {
+                to_remove.push((pkg.clone(), conflict));
             }
         }
 
@@ -384,7 +444,7 @@ fn prune_conflicting_rebuilds(
 #[allow(clippy::too_many_arguments)]
 fn find_broken_rdep_atom(
     nodes: &[DepNode<Atom>],
-    dependent: &InstalledPkg,
+    dependent_use: &FxHashSet<CompactString>,
     target_key: &str,
     old_inst: &InstalledPkg,
     new_cpv: &Cpv,
@@ -406,7 +466,7 @@ fn find_broken_rdep_atom(
                     Some(&old_inst.repository),
                     &old_inst.iuse,
                     &old_inst.use_flags,
-                    &dependent.use_flags,
+                    dependent_use,
                 );
                 if !old_ok {
                     continue;
@@ -418,7 +478,7 @@ fn find_broken_rdep_atom(
                     Some(new_repo),
                     new_iuse,
                     new_enabled,
-                    &dependent.use_flags,
+                    dependent_use,
                 );
                 if !new_ok {
                     return Some(atom.clone());
@@ -427,7 +487,7 @@ fn find_broken_rdep_atom(
             DepNode::AllOf(children) => {
                 if let Some(a) = find_broken_rdep_atom(
                     children,
-                    dependent,
+                    dependent_use,
                     target_key,
                     old_inst,
                     new_cpv,
@@ -444,10 +504,10 @@ fn find_broken_rdep_atom(
                 negated,
                 children,
             } => {
-                if dependent.use_flags.contains(flag.as_str()) != *negated
+                if dependent_use.contains(flag.as_str()) != *negated
                     && let Some(a) = find_broken_rdep_atom(
                         children,
-                        dependent,
+                        dependent_use,
                         target_key,
                         old_inst,
                         new_cpv,

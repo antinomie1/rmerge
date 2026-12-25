@@ -274,11 +274,21 @@ pub fn print_info(config: &PortageConfig, index: &RepoIndex, vdb: &Vdb, t: Text)
                 .join(" "),
         ),
         ("CFLAGS", config.var("CFLAGS").unwrap_or("").to_owned()),
+        ("LDFLAGS", config.var("LDFLAGS").unwrap_or("").to_owned()),
         ("MAKEOPTS", config.var("MAKEOPTS").unwrap_or("").to_owned()),
+        (
+            "LC_MESSAGES",
+            config.var("LC_MESSAGES").unwrap_or("").to_owned(),
+        ),
         (
             "EMERGE_DEFAULT_OPTS",
             config.var("EMERGE_DEFAULT_OPTS").unwrap_or("").to_owned(),
         ),
+        ("FEATURES", {
+            let mut f: Vec<&str> = config.features.iter().map(CompactString::as_str).collect();
+            f.sort_unstable();
+            f.join(" ")
+        }),
         ("INSTALL_MASK", config.install_mask.join(" ")),
         (
             "ACCEPT_LICENSE",
@@ -384,6 +394,7 @@ pub fn print_unmask_suggestions(suggestions: &[UnmaskSuggestion], t: Text) {
         let file = match s.kind {
             SuggestionKind::Keyword => "/etc/portage/package.accept_keywords",
             SuggestionKind::Mask => "/etc/portage/package.unmask",
+            SuggestionKind::License => "/etc/portage/package.license",
             SuggestionKind::UseFlag => "/etc/portage/package.use",
         };
         eprintln!("  {file}: {}", s.detail);

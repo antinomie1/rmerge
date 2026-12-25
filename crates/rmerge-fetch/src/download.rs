@@ -11,7 +11,7 @@ use blake2::{Blake2b512, Digest};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use owo_colors::{OwoColorize, Stream, Style};
 use rayon::prelude::*;
-use rmerge_config::{PortageConfig, prioritize_mirrors};
+use rmerge_config::PortageConfig;
 use rmerge_repo::{FileLock, verify_manifest_entry};
 use ureq::Agent;
 
@@ -114,14 +114,14 @@ pub fn expand_distfile_urls(task: &DistfileTask, config: &PortageConfig) -> Vec<
         }
     }
 
-    // Upstream `SRC_URI` URLs (expanding `mirror://<group>/<path>` via `thirdpartymirrors`,
-    // keeping non-official mirrors ahead of official hosts).
+    // Upstream `SRC_URI` URLs (expanding `mirror://<group>/<path>` via `thirdpartymirrors`
+    // in exact configured order).
     for raw_url in &task.urls {
         if let Some(rest) = raw_url.strip_prefix("mirror://") {
             if let Some((group, rel_path)) = rest.split_once('/')
                 && let Some(bases) = config.thirdparty_mirrors.get(group)
             {
-                for b in prioritize_mirrors(bases) {
+                for b in bases {
                     let base = b.trim_end_matches('/');
                     if group == "gentoo" {
                         push_unique(&mut upstream_urls, format!("{base}/{hash_dir}/{rel_path}"));
@@ -278,8 +278,8 @@ pub fn sync_binhost_indexes(
     repos
         .par_iter()
         .map(|repo| {
-            let candidate_uris = repo.candidate_uris_with_mirrors(&config.gentoo_mirrors());
-            let http_uris: Vec<&String> = candidate_uris
+            let http_uris: Vec<&String> = repo
+                .sync_uris
                 .iter()
                 .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
                 .collect();
@@ -944,10 +944,10 @@ mod tests {
         assert_eq!(
             urls,
             vec![
-                "https://mirrors.bfsu.edu.cn/gentoo/distfiles/32/hello-2.12.3.tar.gz",
-                "https://mirrors.bfsu.edu.cn/gentoo/distfiles/hello-2.12.3.tar.gz",
                 "https://distfiles.gentoo.org/distfiles/32/hello-2.12.3.tar.gz",
                 "https://distfiles.gentoo.org/distfiles/hello-2.12.3.tar.gz",
+                "https://mirrors.bfsu.edu.cn/gentoo/distfiles/32/hello-2.12.3.tar.gz",
+                "https://mirrors.bfsu.edu.cn/gentoo/distfiles/hello-2.12.3.tar.gz",
                 "https://ftpmirror.gnu.org/gnu/hello/hello-2.12.3.tar.gz",
                 "https://ftp.gnu.org/gnu/hello/hello-2.12.3.tar.gz",
                 "https://upstream.example/hello-2.12.3.tar.gz",

@@ -565,7 +565,6 @@ fn fetch_binpkg_only(
     );
     let force_sig = config.has_feature("getbinpkg-force-signature");
     let global_req_sig = config.has_feature("binpkg-request-signature") || force_sig;
-    let gentoo_mirrors = config.gentoo_mirrors();
 
     for entry in candidates {
         let rel_path = entry.default_rel_path();
@@ -588,21 +587,20 @@ fn fetch_binpkg_only(
             }
         }
 
-        // Download from binrepo's mirror-prioritized URIs (with automatic Gentoo mirror fallback).
+        // Download from binrepo's configured `sync_uris` in exact order.
         if local_pkg.is_none() {
             if local_only {
                 continue;
             }
             let mut base_uris: Vec<String> = Vec::new();
             if let Some(b) = binrepo {
-                base_uris.extend(b.candidate_uris_with_mirrors(&gentoo_mirrors));
+                base_uris.extend(b.sync_uris.iter().cloned());
             }
             if let Some(u) = &entry.uri
                 && !base_uris.contains(u)
             {
                 base_uris.push(u.clone());
             }
-            let base_uris = rmerge_config::prioritize_mirrors(&base_uris);
 
             // Write to `binrepo.location` if writable, otherwise `${PKGDIR}`.
             let target_path = binrepo
@@ -680,7 +678,7 @@ fn fetch_binpkg_only(
         // OpenPGP signature verification for GPKG when enabled on binrepo or FEATURES.
         let need_sig = entry.binrepo != "local"
             && (binrepo.is_some_and(|b| b.verify_signature) || global_req_sig)
-            && !config.has_feature("-binpkg-request-signature");
+            && !config.is_feature_disabled("binpkg-request-signature");
         if need_sig && pkg_path.to_string_lossy().ends_with(".gpkg.tar") {
             match verify_gpkg_signature(&pkg_path, &config.binpkg_gpg_dir()) {
                 SignatureStatus::Verified => {}
