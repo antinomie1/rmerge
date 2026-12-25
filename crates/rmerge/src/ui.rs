@@ -54,7 +54,7 @@ pub fn print_error(t: Text, msg: &str) {
 }
 
 /// Renders the resolved merge plan in a modern, aligned Portage-familiar format.
-pub fn print_merge_plan(plan: &MergePlan, elapsed_ms: f64, verbose: bool, t: Text) {
+pub fn print_merge_plan(plan: &MergePlan, elapsed_ms: f64, verbose: bool, tree: bool, t: Text) {
     if plan.actions.is_empty() {
         out_line(&styled_out(t.nothing_to_merge(), Style::new().green()));
         return;
@@ -62,8 +62,12 @@ pub fn print_merge_plan(plan: &MergePlan, elapsed_ms: f64, verbose: bool, t: Tex
 
     print_section(t.header_plan());
 
-    for action in &plan.actions {
-        print_action_row(action, verbose);
+    if tree {
+        print_plan_tree(&plan.actions, verbose);
+    } else {
+        for action in &plan.actions {
+            print_action_row(action, verbose, 0);
+        }
     }
 
     for b in &plan.blockers {
@@ -101,7 +105,46 @@ pub fn print_merge_plan(plan: &MergePlan, elapsed_ms: f64, verbose: bool, t: Tex
     ));
 }
 
-fn print_action_row(action: &PlannedAction, verbose: bool) {
+fn print_plan_tree(actions: &[PlannedAction], verbose: bool) {
+    use rustc_hash::{FxHashMap, FxHashSet};
+
+    fn walk<'a>(
+        action: &'a PlannedAction,
+        by_cpv: &FxHashMap<&'a rmerge_pms::Cpv, &'a PlannedAction>,
+        visited: &mut FxHashSet<&'a rmerge_pms::Cpv>,
+        depth: usize,
+        verbose: bool,
+    ) {
+        if !visited.insert(&action.cpv) {
+            return;
+        }
+        print_action_row(action, verbose, depth);
+        for dep_cpv in &action.build_deps {
+            if let Some(dep_action) = by_cpv.get(dep_cpv) {
+                walk(dep_action, by_cpv, visited, depth + 1, verbose);
+            }
+        }
+    }
+
+    let by_cpv: FxHashMap<&rmerge_pms::Cpv, &PlannedAction> =
+        actions.iter().map(|a| (&a.cpv, a)).collect();
+    let referenced: FxHashSet<&rmerge_pms::Cpv> =
+        actions.iter().flat_map(|a| a.build_deps.iter()).collect();
+    let mut visited: FxHashSet<&rmerge_pms::Cpv> = FxHashSet::default();
+
+    // Print top-level roots (actions not depended on by another planned action) in reverse order.
+    for action in actions.iter().rev() {
+        if !referenced.contains(&action.cpv) {
+            walk(action, &by_cpv, &mut visited, 0, verbose);
+        }
+    }
+    for action in actions.iter().rev() {
+        walk(action, &by_cpv, &mut visited, 0, verbose);
+    }
+}
+
+fn print_action_row(action: &PlannedAction, verbose: bool, indent_level: usize) {
+    let pad = "  ".repeat(indent_level);
     let badge = match action.kind {
         ActionKind::New => styled_out("[N ]", Style::new().green().bold()),
         ActionKind::NewSlot => styled_out("[NS]", Style::new().green().bold()),
@@ -133,7 +176,7 @@ fn print_action_row(action: &PlannedAction, verbose: bool) {
         .unwrap_or_default();
 
     out_line(&format!(
-        "  {badge} {src_tag} {cat_slash}{pv_bold}{slot_suffix}  {repo_tag}{bin_tag}"
+        "  {pad}{badge} {src_tag} {cat_slash}{pv_bold}{slot_suffix}  {repo_tag}{bin_tag}"
     ));
 
     if let Some(old) = &action.replacing
@@ -141,7 +184,7 @@ fn print_action_row(action: &PlannedAction, verbose: bool) {
     {
         let diff = format!("[{} -> {}]", old.version, action.cpv.version);
         out_line(&format!(
-            "          {}",
+            "          {pad}{}",
             styled_out(&diff, Style::new().dimmed())
         ));
     }

@@ -16,8 +16,8 @@ use rmerge_merge::unmerge_package;
 use rmerge_pms::{Atom, Version};
 use rmerge_repo::{RepoIndex, Vdb, WorldFile};
 use rmerge_solver::{
-    SolveOptions, SolverError, compute_depclean, compute_depclean_targets, parse_user_target,
-    resolve,
+    DepcleanOptions, SolveOptions, SolverError, compute_depclean_targets_with_opts,
+    compute_depclean_with_opts, parse_user_target, resolve,
 };
 
 use crate::engine::{ExecuteOptions, execute_plan};
@@ -53,12 +53,16 @@ struct Cli {
     pretend: bool,
 
     /// Show detailed USE flags and version transitions
-    #[arg(short = 'v', long)]
+    #[arg(short = 'v', long, global = true)]
     verbose: bool,
 
     /// Suppress non-essential progress output
-    #[arg(short = 'q', long)]
+    #[arg(short = 'q', long, global = true)]
     quiet: bool,
+
+    /// Display dependency tree view (`-t`)
+    #[arg(short = 't', long)]
+    tree: bool,
 
     /// Update target packages to the newest acceptable versions
     #[arg(short = 'u', long)]
@@ -80,9 +84,21 @@ struct Cli {
     #[arg(short = '1', long)]
     oneshot: bool,
 
-    /// Include build-time dependencies (`BDEPEND`/`DEPEND`) for installed packages
-    #[arg(long = "with-bdeps")]
-    with_bdeps: bool,
+    /// Control adding targets to `@world` (`--select[=y|n]` / `-w`)
+    #[arg(short = 'w', long, num_args = 0..=1, default_missing_value = "y")]
+    select: Option<String>,
+
+    /// Remove atoms from `@world` without unmerging (or control deselection on `-c`/`-C`: `--deselect[=y|n]`)
+    #[arg(long, num_args = 0..=1, default_missing_value = "y", global = true)]
+    deselect: Option<String>,
+
+    /// Skip already-installed targets without rebuilding (still records in `@world` unless `-1`)
+    #[arg(short = 'n', long)]
+    noreplace: bool,
+
+    /// Include build-time dependencies (`--with-bdeps[=y|n]`)
+    #[arg(long = "with-bdeps", num_args = 0..=1, default_missing_value = "y", global = true)]
+    with_bdeps: Option<String>,
 
     /// Ignore installed packages and recalculate entire tree
     #[arg(short = 'e', long = "emptytree")]
@@ -100,9 +116,17 @@ struct Cli {
     #[arg(short = 'f', long)]
     fetchonly: bool,
 
+    /// Download ALL distfiles in `SRC_URI` regardless of USE flags (`-F`)
+    #[arg(short = 'F', long = "fetch-all-uri")]
+    fetch_all_uri: bool,
+
     /// Build GLEP 78 binary packages (`.gpkg.tar`) alongside merging
     #[arg(short = 'b', long)]
     buildpkg: bool,
+
+    /// Build binary packages ONLY without merging to `${ROOT}` (`-B`)
+    #[arg(short = 'B', long = "buildpkgonly")]
+    buildpkgonly: bool,
 
     /// Prefer local binary packages from `${PKGDIR}` / binhost cache (`-k`)
     #[arg(short = 'k', long)]
@@ -120,16 +144,36 @@ struct Cli {
     #[arg(short = 'G', long)]
     getbinpkgonly: bool,
 
-    /// Require binary package USE flags to match effective USE (`y` or `n`)
-    #[arg(long = "binpkg-respect-use")]
+    /// Require binary package USE flags to match effective USE (`--binpkg-respect-use[=y|n]`)
+    #[arg(long = "binpkg-respect-use", num_args = 0..=1, default_missing_value = "y")]
     binpkg_respect_use: Option<String>,
+
+    /// Exclude matching atoms from merge, update, or depclean (`--exclude`)
+    #[arg(long = "exclude", global = true)]
+    exclude: Vec<String>,
+
+    /// Exclude matching atoms from local `--usepkg` binary installation
+    #[arg(long = "usepkg-exclude")]
+    usepkg_exclude: Vec<String>,
+
+    /// Exclude matching atoms from remote `--getbinpkg` binary installation
+    #[arg(long = "getbinpkg-exclude")]
+    getbinpkg_exclude: Vec<String>,
+
+    /// Continue building unaffected packages if a build fails (`--keep-going[=y|n]`)
+    #[arg(long = "keep-going", num_args = 0..=1, default_missing_value = "y")]
+    keep_going: Option<String>,
+
+    /// Suppress verbose build output (`--quiet-build[=y|n]`)
+    #[arg(long = "quiet-build", num_args = 0..=1, default_missing_value = "y")]
+    quiet_build: Option<String>,
 
     /// Refresh configured remote binhost `Packages` indexes (`--sync-binhosts`)
     #[arg(long = "sync-binhosts")]
     sync_binhosts: bool,
 
-    /// Maximum parallel package builds (`-j`; defaults to `EMERGE_DEFAULT_OPTS` or 1)
-    #[arg(short = 'j', long)]
+    /// Maximum parallel package builds (`-j [N]`; bare `-j` uses all CPUs)
+    #[arg(short = 'j', long, num_args = 0..=1, default_missing_value = "0")]
     jobs: Option<usize>,
 
     /// Throttle launching parallel builds above this 1-min load average (`-l`)
@@ -305,9 +349,7 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
                 ui::print_search_results(&hits, &vdb, t);
                 Ok(ExitCode::SUCCESS)
             }
-            Commands::Depclean { targets } => {
-                run_depclean(&config, targets, cli.pretend, cli.ask, t)
-            }
+            Commands::Depclean { targets } => run_depclean(&config, targets, cli, t),
             Commands::Helper { .. } | Commands::SandboxExec { .. } => unreachable!(),
         };
     }
@@ -356,10 +398,13 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if cli.depclean {
-        return run_depclean(&config, &cli.targets, cli.pretend, cli.ask, t);
+        return run_depclean(&config, &cli.targets, cli, t);
     }
     if cli.unmerge {
-        return run_unmerge(&config, &cli.targets, cli.pretend, cli.ask, t);
+        return run_unmerge(&config, &cli.targets, cli, t);
+    }
+    if parse_yn(cli.deselect.as_deref()) == Some(true) {
+        return run_deselect(&config, &cli.targets, cli.pretend, cli.ask, t);
     }
 
     if cli.targets.is_empty() {
@@ -387,7 +432,7 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     let defaults = &config.emerge_defaults;
     let effective_ask = cli.ask || defaults.ask;
     let effective_verbose = cli.verbose || defaults.verbose;
-    let effective_with_bdeps = cli.with_bdeps || defaults.with_bdeps;
+    let effective_with_bdeps = parse_yn(cli.with_bdeps.as_deref()).unwrap_or(defaults.with_bdeps);
     let effective_usepkgonly = cli.usepkgonly || defaults.usepkgonly;
     let effective_usepkg = cli.usepkg || defaults.usepkg || effective_usepkgonly;
     let effective_getbinpkgonly = cli.getbinpkgonly || defaults.getbinpkgonly;
@@ -395,14 +440,18 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         || defaults.getbinpkg
         || effective_getbinpkgonly
         || config.has_feature("getbinpkg");
-    let effective_binpkg_respect_use = cli
-        .binpkg_respect_use
-        .as_deref()
-        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "n" | "no" | "false" | "0"))
+    let effective_binpkg_respect_use = parse_yn(cli.binpkg_respect_use.as_deref())
         .or(defaults.binpkg_respect_use)
         .unwrap_or(true);
     let effective_buildpkg = cli.buildpkg || defaults.buildpkg || config.has_feature("buildpkg");
-    let effective_jobs = cli.jobs.or(defaults.jobs).unwrap_or(1).max(1);
+    let effective_keep_going = parse_yn(cli.keep_going.as_deref()).unwrap_or(defaults.keep_going);
+    let effective_quiet_build =
+        parse_yn(cli.quiet_build.as_deref()).unwrap_or(defaults.quiet_build);
+    let effective_jobs = match cli.jobs {
+        Some(0) => std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        Some(n) => n.max(1),
+        None => defaults.jobs.unwrap_or(1).max(1),
+    };
     let effective_load = cli.load_average.or(defaults.load_average);
     let default_fetch = if config.has_feature("parallel-fetch") {
         4
@@ -429,6 +478,14 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     }
 
     let targets = expand_cli_targets(&cli.targets, &config, &index, &vdb)?;
+    let parse_atom_list = |raws: &[String]| -> Result<Vec<Atom>, String> {
+        raws.iter()
+            .map(|s| {
+                s.parse::<Atom>()
+                    .map_err(|_| format!("invalid exclusion atom: {s}"))
+            })
+            .collect()
+    };
     let solve_opts = SolveOptions {
         update: cli.update,
         deep: cli.deep,
@@ -438,11 +495,15 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         empty_tree: cli.empty_tree,
         nodeps: cli.nodeps,
         onlydeps: cli.onlydeps,
+        noreplace: cli.noreplace,
         usepkg: effective_usepkg,
         usepkgonly: effective_usepkgonly,
         getbinpkg: effective_getbinpkg,
         getbinpkgonly: effective_getbinpkgonly,
         binpkg_respect_use: effective_binpkg_respect_use,
+        exclude: parse_atom_list(&cli.exclude)?,
+        usepkg_exclude: parse_atom_list(&cli.usepkg_exclude)?,
+        getbinpkg_exclude: parse_atom_list(&cli.getbinpkg_exclude)?,
     };
 
     let t_solve = Instant::now();
@@ -460,9 +521,35 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     };
     let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
 
-    ui::print_merge_plan(&plan, solve_ms, effective_verbose, t);
+    ui::print_merge_plan(&plan, solve_ms, effective_verbose, cli.tree, t);
 
-    if cli.pretend || plan.actions.is_empty() {
+    let effective_oneshot = match parse_yn(cli.select.as_deref()) {
+        Some(true) => false,
+        Some(false) => true,
+        None => cli.oneshot || cli.targets.iter().any(|s| s.starts_with('@')),
+    };
+
+    if cli.pretend {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if plan.actions.is_empty() {
+        // Per Portage `-n`/`--noreplace` & `--select`: still record already-installed explicit targets in `@world`.
+        if !effective_oneshot && !cli.buildpkgonly && !cli.fetchonly && !cli.fetch_all_uri {
+            let world_path = config.paths.world_file();
+            let mut world = WorldFile::load(&world_path).map_err(|e| e.to_string())?;
+            let mut modified = false;
+            for atom in &targets {
+                if !atom.is_blocker()
+                    && !vdb.find_matching(atom).is_empty()
+                    && world.add(atom.key().to_string())
+                {
+                    modified = true;
+                }
+            }
+            if modified {
+                world.save(&world_path).map_err(|e| e.to_string())?;
+            }
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if effective_ask && !ui::prompt_confirm(t) {
@@ -475,15 +562,18 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
         load_average: effective_load,
         download: download_opts,
         fetchonly: cli.fetchonly,
-        oneshot: cli.oneshot || cli.targets.iter().any(|s| s.starts_with('@')),
+        fetch_all_uri: cli.fetch_all_uri,
+        oneshot: effective_oneshot,
         usepkg: effective_usepkg,
         usepkgonly: effective_usepkgonly,
         getbinpkg: effective_getbinpkg,
         getbinpkgonly: effective_getbinpkgonly,
         binpkg_respect_use: effective_binpkg_respect_use,
         buildpkg: effective_buildpkg,
+        buildpkgonly: cli.buildpkgonly,
+        keep_going: effective_keep_going,
         run_tests: config.has_feature("test"),
-        quiet: cli.quiet || defaults.quiet_build,
+        quiet: cli.quiet || effective_quiet_build,
         keep_work: config.has_feature("keepwork"),
     };
     execute_plan(&plan, &targets, &config, &index, &mut vdb, &exec_opts, t)
@@ -650,16 +740,33 @@ fn resolve_vdb_atom(raw: &str, vdb: &Vdb) -> Result<Atom, String> {
     }
 }
 
+fn parse_yn(val: Option<&str>) -> Option<bool> {
+    val.map(|v| !matches!(v.to_ascii_lowercase().as_str(), "n" | "no" | "false" | "0"))
+}
+
 fn run_depclean(
     config: &PortageConfig,
     raw_targets: &[String],
-    pretend: bool,
-    ask: bool,
+    cli: &Cli,
     t: Text,
 ) -> Result<ExitCode, String> {
-    let vdb = Vdb::load(&config.paths.vdb_dir()).map_err(|e| e.to_string())?;
+    let mut vdb = Vdb::load(&config.paths.vdb_dir()).map_err(|e| e.to_string())?;
     let world_path = config.paths.world_file();
     let mut world = WorldFile::load(&world_path).map_err(|e| e.to_string())?;
+
+    let exclude: Result<Vec<Atom>, String> = cli
+        .exclude
+        .iter()
+        .map(|s| {
+            s.parse::<Atom>()
+                .map_err(|_| format!("invalid exclusion atom: {s}"))
+        })
+        .collect();
+    let dep_opts = DepcleanOptions {
+        // Per Portage `--depclean`: `--with-bdeps` defaults to `y` during depclean unless `=n`.
+        with_bdeps: parse_yn(cli.with_bdeps.as_deref()).unwrap_or(true),
+        exclude: exclude?,
+    };
 
     let targeted = !raw_targets.is_empty();
     let plan = if targeted {
@@ -667,27 +774,31 @@ fn run_depclean(
         for raw in raw_targets {
             atoms.push(resolve_vdb_atom(raw, &vdb)?);
         }
-        compute_depclean_targets(config, &vdb, &atoms)
+        compute_depclean_targets_with_opts(config, &vdb, &world, &atoms, &dep_opts)
     } else {
-        compute_depclean(config, &vdb, &world)
+        compute_depclean_with_opts(config, &vdb, &world, &dep_opts)
     };
     ui::print_depclean(&plan, t);
 
-    if pretend || plan.removable.is_empty() {
+    if cli.pretend || plan.removable.is_empty() {
         return Ok(ExitCode::SUCCESS);
     }
-    let effective_ask = ask || config.emerge_defaults.ask;
+    let effective_ask = cli.ask || config.emerge_defaults.ask;
     if effective_ask && !ui::prompt_confirm(t) {
         println!("{}", t.cancelled());
         return Ok(ExitCode::SUCCESS);
     }
 
+    let deselect = parse_yn(cli.deselect.as_deref()).unwrap_or(targeted);
     let mut world_changed = false;
     for cpv in &plan.removable {
-        if let Some(pkg) = vdb.get_cpv(cpv) {
-            let report = unmerge_package(pkg, config, &vdb).map_err(|e| e.to_string())?;
+        if let Some(pkg) = vdb.get_cpv(cpv).cloned() {
+            let report = unmerge_package(&pkg, config, &vdb).map_err(|e| e.to_string())?;
             println!("  [-] {} ({} files)", report.cpv, report.removed_files);
-            if targeted && world.remove(&cpv.key()) {
+            // Refresh in-memory VDB immediately so subsequent unmerges in the same depclean
+            // batch do not falsely preserve shared libraries of already-removed dependents.
+            vdb.packages.retain(|p| p.cpv != *cpv);
+            if deselect && world.remove(&cpv.key()) {
                 world_changed = true;
             }
         }
@@ -698,14 +809,68 @@ fn run_depclean(
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_unmerge(
+fn run_deselect(
     config: &PortageConfig,
     raw_targets: &[String],
     pretend: bool,
     ask: bool,
     t: Text,
 ) -> Result<ExitCode, String> {
+    if raw_targets.is_empty() {
+        return Err(t
+            .pick(
+                "--deselect requires at least one package atom",
+                "--deselect 需要至少指定一个软件包原子",
+            )
+            .to_owned());
+    }
     let vdb = Vdb::load(&config.paths.vdb_dir()).map_err(|e| e.to_string())?;
+    let world_path = config.paths.world_file();
+    let mut world = WorldFile::load(&world_path).map_err(|e| e.to_string())?;
+
+    let mut to_deselect = Vec::new();
+    for raw in raw_targets {
+        let key = if raw.contains('/') {
+            raw.parse::<Atom>()
+                .map(|a| a.key().to_string())
+                .map_err(|_| format!("invalid package atom: {raw}"))?
+        } else {
+            resolve_vdb_atom(raw, &vdb)?.key().to_string()
+        };
+        if world.atoms.contains(&key) {
+            to_deselect.push(key);
+        }
+    }
+    if to_deselect.is_empty() {
+        println!("{}", t.nothing_to_merge());
+        return Ok(ExitCode::SUCCESS);
+    }
+    ui::print_section(t.pick("Deselecting from @world", "从 @world 移除记录"));
+    for k in &to_deselect {
+        println!("  [-] {k}");
+    }
+    if pretend {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let effective_ask = ask || config.emerge_defaults.ask;
+    if effective_ask && !ui::prompt_confirm(t) {
+        println!("{}", t.cancelled());
+        return Ok(ExitCode::SUCCESS);
+    }
+    for k in &to_deselect {
+        world.remove(k);
+    }
+    world.save(&world_path).map_err(|e| e.to_string())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_unmerge(
+    config: &PortageConfig,
+    raw_targets: &[String],
+    cli: &Cli,
+    t: Text,
+) -> Result<ExitCode, String> {
+    let mut vdb = Vdb::load(&config.paths.vdb_dir()).map_err(|e| e.to_string())?;
     let mut to_remove = Vec::new();
     for raw in raw_targets {
         let atom = resolve_vdb_atom(raw, &vdb)?;
@@ -721,23 +886,26 @@ fn run_unmerge(
     for cpv in &to_remove {
         println!("  [-] {cpv}");
     }
-    if pretend {
+    if cli.pretend {
         return Ok(ExitCode::SUCCESS);
     }
-    if ask && !ui::prompt_confirm(t) {
+    let effective_ask = cli.ask || config.emerge_defaults.ask;
+    if effective_ask && !ui::prompt_confirm(t) {
         println!("{}", t.cancelled());
         return Ok(ExitCode::SUCCESS);
     }
 
+    let deselect = parse_yn(cli.deselect.as_deref()).unwrap_or(true);
     let world_path = config.paths.world_file();
     let mut world = WorldFile::load(&world_path).unwrap_or_default();
     let mut world_changed = false;
 
     for cpv in &to_remove {
-        if let Some(pkg) = vdb.get_cpv(cpv) {
-            let report = unmerge_package(pkg, config, &vdb).map_err(|e| e.to_string())?;
+        if let Some(pkg) = vdb.get_cpv(cpv).cloned() {
+            let report = unmerge_package(&pkg, config, &vdb).map_err(|e| e.to_string())?;
             println!("  [-] {} ({} files)", report.cpv, report.removed_files);
-            if world.remove(&cpv.key()) {
+            vdb.packages.retain(|p| p.cpv != *cpv);
+            if deselect && world.remove(&cpv.key()) {
                 world_changed = true;
             }
         }

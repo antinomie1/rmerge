@@ -14,7 +14,10 @@ use rmerge_repo::{EbuildRecord, InstalledPkg, RepoIndex, Vdb};
 use rustc_hash::FxHashSet;
 use thiserror::Error;
 
-pub use depclean::{DepcleanBlocker, DepcleanPlan, compute_depclean, compute_depclean_targets};
+pub use depclean::{
+    DepcleanBlocker, DepcleanOptions, DepcleanPlan, compute_depclean, compute_depclean_targets,
+    compute_depclean_targets_with_opts, compute_depclean_with_opts,
+};
 pub use diagnose::{ConflictReport, RequiredUseViolation, UseChangeNeeded};
 
 #[derive(Debug, Error)]
@@ -65,11 +68,15 @@ pub struct SolveOptions {
     pub empty_tree: bool,
     pub nodeps: bool,
     pub onlydeps: bool,
+    pub noreplace: bool,
     pub usepkg: bool,
     pub usepkgonly: bool,
     pub getbinpkg: bool,
     pub getbinpkgonly: bool,
     pub binpkg_respect_use: bool,
+    pub exclude: Vec<Atom>,
+    pub usepkg_exclude: Vec<Atom>,
+    pub getbinpkg_exclude: Vec<Atom>,
 }
 
 impl Default for SolveOptions {
@@ -83,11 +90,15 @@ impl Default for SolveOptions {
             empty_tree: false,
             nodeps: false,
             onlydeps: false,
+            noreplace: false,
             usepkg: false,
             usepkgonly: false,
             getbinpkg: false,
             getbinpkgonly: false,
             binpkg_respect_use: true,
+            exclude: Vec::new(),
+            usepkg_exclude: Vec::new(),
+            getbinpkg_exclude: Vec::new(),
         }
     }
 }

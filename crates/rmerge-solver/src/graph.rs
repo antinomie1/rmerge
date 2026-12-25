@@ -84,8 +84,11 @@ pub(crate) fn build_merge_plan(
                         rec.meta.slot.effective_subslot() != inst.slot.effective_subslot();
                     let flags_changed = (opts.newuse || opts.changed_use)
                         && use_flags_changed(rec, &eff_use, inst, config, opts.newuse);
-                    let forced =
-                        opts.empty_tree || (is_explicit_target && !opts.update && !opts.onlydeps);
+                    let forced = opts.empty_tree
+                        || (is_explicit_target
+                            && !opts.update
+                            && !opts.onlydeps
+                            && !opts.noreplace);
                     if subslot_changed || flags_changed || forced {
                         (
                             ActionKind::Reinstall,
@@ -100,6 +103,13 @@ pub(crate) fn build_merge_plan(
         };
 
         if opts.onlydeps && is_explicit_target {
+            continue;
+        }
+        if opts
+            .exclude
+            .iter()
+            .any(|a| a.matches_pkg(&rec.cpv, &rec.meta.slot, Some(&rec.repo)))
+        {
             continue;
         }
 
@@ -137,10 +147,21 @@ pub(crate) fn build_merge_plan(
             actions_map.values().map(|a| a.cpv.to_string()).collect();
         let binhost = BinHostIndex::load_for_cpvs_with_mode(config, &needed_cpvs, !local_only);
         for action in actions_map.values_mut() {
+            let cli_usepkg_excl = opts
+                .usepkg_exclude
+                .iter()
+                .any(|a| a.matches_pkg(&action.cpv, &action.slot, Some(&action.repo)));
+            let cli_getbinpkg_excl = opts
+                .getbinpkg_exclude
+                .iter()
+                .any(|a| a.matches_pkg(&action.cpv, &action.slot, Some(&action.repo)));
             let excluded = if local_only {
                 config.is_usepkg_excluded(&action.cpv, &action.slot, Some(&action.repo))
+                    || cli_usepkg_excl
             } else {
                 config.is_binpkg_excluded(&action.cpv, &action.slot, Some(&action.repo))
+                    || cli_usepkg_excl
+                    || cli_getbinpkg_excl
             };
             if !excluded
                 && let Some(matched) = binhost

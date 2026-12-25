@@ -412,14 +412,61 @@ fn targeted_depclean_blocks_needed_deps_and_allows_unneeded_and_co_removal() {
     );
     assert_eq!(plan_blocked.blocked[0].needed_by[0].0, "app-misc/jq-1.8.2");
 
-    // 2. Single-package depclean on `jq` succeeds because nothing else depends on it.
+    // 2. Single-package depclean on `jq` cascades to its exclusive orphaned dep `oniguruma`,
+    //    ordered dependent-first (`jq` before `oniguruma`).
     let plan_ok =
         rmerge_solver::compute_depclean_targets(&cfg, &vdb, &["app-misc/jq".parse().unwrap()]);
-    assert_eq!(plan_ok.removable.len(), 1);
+    assert_eq!(plan_ok.removable.len(), 2);
     assert_eq!(plan_ok.removable[0].to_string(), "app-misc/jq-1.8.2");
+    assert_eq!(
+        plan_ok.removable[1].to_string(),
+        "dev-libs/oniguruma-6.9.10"
+    );
     assert_eq!(plan_ok.blocked.len(), 0);
 
-    // 3. Co-removal `rmerge -c app-misc/jq dev-libs/oniguruma` removes BOTH cleanly!
+    // 3. When `oniguruma` is explicitly in `@world`, `depclean jq` removes ONLY `jq`.
+    let mut world = WorldFile::default();
+    world.add("app-misc/jq");
+    world.add("dev-libs/oniguruma");
+    let plan_world = rmerge_solver::compute_depclean_targets_with_opts(
+        &cfg,
+        &vdb,
+        &world,
+        &["app-misc/jq".parse().unwrap()],
+        &rmerge_solver::DepcleanOptions::default(),
+    );
+    assert_eq!(plan_world.removable.len(), 1);
+    assert_eq!(plan_world.removable[0].to_string(), "app-misc/jq-1.8.2");
+
+    // 4. When another package `app-misc/other` also needs `oniguruma`, `depclean jq` keeps `oniguruma`.
+    let vdb_shared = Vdb::from_packages(vec![
+        mk_pkg("app-misc/jq-1.8.2", "dev-libs/oniguruma"),
+        mk_pkg("app-misc/other-1.0", "dev-libs/oniguruma"),
+        mk_pkg("dev-libs/oniguruma-6.9.10", ""),
+    ]);
+    let plan_shared = rmerge_solver::compute_depclean_targets(
+        &cfg,
+        &vdb_shared,
+        &["app-misc/jq".parse().unwrap()],
+    );
+    assert_eq!(plan_shared.removable.len(), 1);
+    assert_eq!(plan_shared.removable[0].to_string(), "app-misc/jq-1.8.2");
+
+    // 5. `--exclude` protects matching atoms from depclean.
+    let plan_excl = rmerge_solver::compute_depclean_targets_with_opts(
+        &cfg,
+        &vdb,
+        &WorldFile::default(),
+        &["app-misc/jq".parse().unwrap()],
+        &rmerge_solver::DepcleanOptions {
+            with_bdeps: true,
+            exclude: vec!["dev-libs/oniguruma".parse().unwrap()],
+        },
+    );
+    assert_eq!(plan_excl.removable.len(), 1);
+    assert_eq!(plan_excl.removable[0].to_string(), "app-misc/jq-1.8.2");
+
+    // 6. Co-removal `rmerge -c app-misc/jq dev-libs/oniguruma` removes BOTH cleanly!
     let plan_both = rmerge_solver::compute_depclean_targets(
         &cfg,
         &vdb,

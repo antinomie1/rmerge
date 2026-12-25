@@ -54,6 +54,7 @@ pub struct ExecuteOptions {
     pub load_average: Option<f64>,
     pub download: DownloadOptions,
     pub fetchonly: bool,
+    pub fetch_all_uri: bool,
     pub oneshot: bool,
     pub usepkg: bool,
     pub usepkgonly: bool,
@@ -61,6 +62,8 @@ pub struct ExecuteOptions {
     pub getbinpkgonly: bool,
     pub binpkg_respect_use: bool,
     pub buildpkg: bool,
+    pub buildpkgonly: bool,
+    pub keep_going: bool,
     pub run_tests: bool,
     pub quiet: bool,
     pub keep_work: bool,
@@ -73,6 +76,7 @@ impl Default for ExecuteOptions {
             load_average: None,
             download: DownloadOptions::default(),
             fetchonly: false,
+            fetch_all_uri: false,
             oneshot: false,
             usepkg: false,
             usepkgonly: false,
@@ -80,6 +84,8 @@ impl Default for ExecuteOptions {
             getbinpkgonly: false,
             binpkg_respect_use: true,
             buildpkg: false,
+            buildpkgonly: false,
+            keep_going: false,
             run_tests: false,
             quiet: false,
             keep_work: false,
@@ -119,7 +125,8 @@ pub fn execute_plan(
     // Stage 1: Collect & prefetch distfiles only for actions building from source.
     // Run `fetch_distfiles` BEFORE creating the build ProgressBar so `MultiProgress`
     // exclusively owns stderr during downloads with zero bar collision.
-    let (all_tasks, per_action_distfiles) = collect_plan_distfiles(plan, index)?;
+    let (all_tasks, per_action_distfiles) =
+        collect_plan_distfiles(plan, index, opts.fetch_all_uri)?;
     if !all_tasks.is_empty() {
         if !opts.quiet {
             eprintln!("== {} ({})", t.fetching(), all_tasks.len());
@@ -143,7 +150,7 @@ pub fn execute_plan(
 
     let dead_binhosts: Mutex<FxHashSet<String>> = Mutex::new(FxHashSet::default());
 
-    if opts.fetchonly {
+    if opts.fetchonly || opts.fetch_all_uri {
         let dummy_pb = ProgressBar::hidden();
         for action in &plan.actions {
             if action.is_binpkg {
@@ -255,8 +262,8 @@ pub fn execute_plan(
 
     pb.finish_with_message(t.done().to_owned());
 
-    // Record explicit non-oneshot targets in `/var/lib/portage/world`.
-    if !opts.oneshot && !explicit_targets.is_empty() {
+    // Record explicit non-oneshot targets in `/var/lib/portage/world` (skipped for `-B`).
+    if !opts.oneshot && !opts.buildpkgonly && !explicit_targets.is_empty() {
         let world_path = config.paths.world_file();
         let mut world = WorldFile::load(&world_path)?;
         let mut modified = false;
@@ -298,7 +305,9 @@ fn worker_loop(
         let job_idx = {
             let mut guard = state.lock().expect("scheduler mutex poisoned");
             loop {
-                if guard.failed.is_some() || guard.completed == plan.actions.len() {
+                if (!opts.keep_going && guard.failed.is_some())
+                    || guard.completed == plan.actions.len()
+                {
                     return;
                 }
                 if let Some(idx) = guard.ready.pop_front() {
@@ -356,6 +365,9 @@ fn worker_loop(
                 }
             }
             Err(err) => {
+                if opts.keep_going {
+                    log_pb(pb, opts.quiet, &format!("  ! {} failed: {err}", action.cpv));
+                }
                 if guard.failed.is_none() {
                     guard.failed = Some(err);
                 }
@@ -447,7 +459,7 @@ fn build_and_merge_single(
     )?;
 
     // Optional GLEP 78 GPKG packaging also runs in parallel before entering the merge gate.
-    if opts.buildpkg {
+    if opts.buildpkg || opts.buildpkgonly {
         let gpkg_out = config
             .pkgdir
             .join(record.cpv.category.as_str())
@@ -492,6 +504,12 @@ fn build_and_merge_single(
             &action.use_state,
             Some(1),
         );
+        if opts.buildpkgonly {
+            if !opts.keep_work {
+                let _ = build_dirs.cleanup();
+            }
+            return Ok((Vec::new(), Vec::new()));
+        }
     }
 
     // Serialized atomic merge + VDB commit gate (prevents any filesystem/VDB races).
@@ -792,6 +810,7 @@ fn try_install_binpkg(
 fn collect_plan_distfiles(
     plan: &MergePlan,
     index: &RepoIndex,
+    fetch_all_uri: bool,
 ) -> Result<(Vec<DistfileTask>, Vec<Vec<String>>), EngineError> {
     let mut all_tasks: Vec<DistfileTask> = Vec::new();
     let mut per_action: Vec<Vec<String>> = Vec::with_capacity(plan.actions.len());
@@ -810,11 +829,15 @@ fn collect_plan_distfiles(
             && let Ok(src_ast) = parse_src_uri(&record.meta.src_uri)
         {
             let mut active_uris = Vec::new();
-            flatten_active_items(
-                &src_ast,
-                |f| action.use_state.is_enabled(f),
-                &mut active_uris,
-            );
+            if fetch_all_uri {
+                collect_all_src_uris(&src_ast, &mut active_uris);
+            } else {
+                flatten_active_items(
+                    &src_ast,
+                    |f| action.use_state.is_enabled(f),
+                    &mut active_uris,
+                );
+            }
             let manifest = fs::read_to_string(record.manifest_path(repo_root))
                 .ok()
                 .and_then(|s| Manifest::parse(&s).ok());
@@ -828,7 +851,9 @@ fn collect_plan_distfiles(
             );
             for task in tasks {
                 names.push(task.filename.clone());
-                if !action.is_binpkg && !all_tasks.iter().any(|t| t.filename == task.filename) {
+                if (fetch_all_uri || !action.is_binpkg)
+                    && !all_tasks.iter().any(|t| t.filename == task.filename)
+                {
                     all_tasks.push(task);
                 }
             }
@@ -837,6 +862,24 @@ fn collect_plan_distfiles(
     }
 
     Ok((all_tasks, per_action))
+}
+
+fn collect_all_src_uris<'a>(
+    nodes: &'a [rmerge_pms::dep::DepNode<rmerge_pms::SrcUriEntry>],
+    out: &mut Vec<&'a rmerge_pms::SrcUriEntry>,
+) {
+    for n in nodes {
+        match n {
+            rmerge_pms::dep::DepNode::Item(item) => out.push(item),
+            rmerge_pms::dep::DepNode::AllOf(c)
+            | rmerge_pms::dep::DepNode::AnyOf(c)
+            | rmerge_pms::dep::DepNode::ExactlyOne(c)
+            | rmerge_pms::dep::DepNode::AtMostOne(c)
+            | rmerge_pms::dep::DepNode::UseCond { children: c, .. } => {
+                collect_all_src_uris(c, out);
+            }
+        }
+    }
 }
 
 /// Extracts active `mirror` / `primaryuri` tokens from `RESTRICT` (honoring USE conditionals).
