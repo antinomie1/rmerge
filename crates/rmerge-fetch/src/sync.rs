@@ -85,58 +85,7 @@ fn sync_one_repo(repo: &RepoConfig, timeout_secs: u64) -> Result<(), FetchError>
     };
 
     match sync_type {
-        "git" => {
-            let mut cmd = Command::new("git");
-            // Critical non-hanging flags:
-            // - `gc.auto=0` & `maintenance.auto=false`: never spawn background `git gc` daemon
-            //   after `git pull` (which can hold FDs open and make sync appear hung).
-            // - `http.lowSpeedLimit/Time`: abort stalled network connections automatically.
-            // - `GIT_TERMINAL_PROMPT=0` + `stdin(Stdio::null())`: never hang waiting for TTY input.
-            cmd.env("GIT_TERMINAL_PROMPT", "0")
-                .env("GCM_INTERACTIVE", "never")
-                .env(
-                    "GIT_SSH_COMMAND",
-                    "ssh -o BatchMode=yes -o ConnectTimeout=15",
-                )
-                .stdin(Stdio::null());
-
-            if repo.location.join(".git").exists() {
-                cmd.args([
-                    "-c",
-                    "gc.auto=0",
-                    "-c",
-                    "maintenance.auto=false",
-                    "-c",
-                    "http.lowSpeedLimit=1024",
-                    "-c",
-                    "http.lowSpeedTime=30",
-                    "-C",
-                    &repo.location.to_string_lossy(),
-                    "pull",
-                    "--ff-only",
-                    "--no-stat",
-                ]);
-            } else {
-                if let Some(parent) = repo.location.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                cmd.args([
-                    "-c",
-                    "gc.auto=0",
-                    "-c",
-                    "http.lowSpeedLimit=1024",
-                    "-c",
-                    "http.lowSpeedTime=30",
-                    "clone",
-                    "--depth",
-                    "1",
-                    uri,
-                    &repo.location.to_string_lossy(),
-                ]);
-            }
-
-            run_with_timeout(cmd, repo.name.as_str(), timeout_secs)
-        }
+        "git" => sync_git_repo(repo, uri, timeout_secs),
         "rsync" => {
             fs::create_dir_all(&repo.location).map_err(|source| FetchError::Io {
                 path: repo.location.clone(),
@@ -166,6 +115,134 @@ fn sync_one_repo(repo: &RepoConfig, timeout_secs: u64) -> Result<(), FetchError>
             reason: format!("unsupported sync-type: {other}"),
         }),
     }
+}
+
+/// Builds a non-interactive `git` command with disabled background `gc`/`maintenance`
+/// and server-packing-friendly HTTP settings (avoids premature `curl 28` aborts on large
+/// repos like `gentoo.git`).
+fn git_base_cmd(force_http11: bool) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15",
+        )
+        .stdin(Stdio::null())
+        .args([
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "http.lowSpeedLimit=1",
+            "-c",
+            "http.lowSpeedTime=120",
+            "-c",
+            "http.postBuffer=524288000",
+        ]);
+    if force_http11 {
+        cmd.args(["-c", "http.version=HTTP/1.1"]);
+    }
+    cmd
+}
+
+fn sync_git_repo(repo: &RepoConfig, uri: &str, timeout_secs: u64) -> Result<(), FetchError> {
+    let loc_str = repo.location.to_string_lossy().into_owned();
+    let is_existing = repo.location.join(".git").exists();
+    let is_shallow = repo.location.join(".git/shallow").is_file();
+    let depth = repo.sync_depth.or_else(|| is_shallow.then_some(1));
+
+    if !is_existing {
+        if let Some(parent) = repo.location.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let clone_depth = repo.sync_depth.unwrap_or(1);
+        let run_clone = |http11: bool| {
+            let mut cmd = git_base_cmd(http11);
+            cmd.arg("clone");
+            if clone_depth > 0 {
+                cmd.args(["--depth", &clone_depth.to_string()]);
+            }
+            cmd.args([uri, &loc_str]);
+            run_with_timeout(cmd, repo.name.as_str(), timeout_secs)
+        };
+        return match run_clone(false) {
+            Ok(()) => Ok(()),
+            Err(e) if is_transient_git_http_err(&e) => run_clone(true),
+            Err(e) => Err(e),
+        };
+    }
+
+    // Keep `remote.origin.url` aligned with `/etc/portage/repos.conf` if user switched mirrors.
+    let mut set_url = git_base_cmd(false);
+    set_url.args(["-C", &loc_str, "remote", "set-url", "origin", uri]);
+    let _ = run_with_timeout(set_url, repo.name.as_str(), 15);
+
+    // Determine upstream branch (if tracking a specific branch like `stable`, fetch that ref).
+    let upstream_branch = Command::new("git")
+        .args(["-C", &loc_str, "symbolic-ref", "--short", "HEAD"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|b| !b.is_empty());
+
+    let run_fetch = |http11: bool| {
+        let mut cmd = git_base_cmd(http11);
+        cmd.args(["-C", &loc_str, "fetch", "--no-tags", "origin"]);
+        if let Some(d) = depth
+            && d > 0
+        {
+            cmd.args(["--depth", &d.to_string()]);
+        }
+        if let Some(ref br) = upstream_branch {
+            cmd.arg(br);
+        }
+        run_with_timeout(cmd, repo.name.as_str(), timeout_secs)
+    };
+
+    match run_fetch(false) {
+        Ok(()) => {}
+        Err(e) if is_transient_git_http_err(&e) => run_fetch(true)?,
+        Err(e) => return Err(e),
+    }
+
+    // Fast-forward merge `FETCH_HEAD`; on shallow repos where upstream squashed/rebased history
+    // (common on Gentoo git mirrors), fall back cleanly to `git reset --hard FETCH_HEAD`.
+    let mut merge = git_base_cmd(false);
+    merge.args([
+        "-C",
+        &loc_str,
+        "merge",
+        "--ff-only",
+        "--no-stat",
+        "FETCH_HEAD",
+    ]);
+    if let Err(merge_err) = run_with_timeout(merge, repo.name.as_str(), 60) {
+        if is_shallow || depth.is_some() {
+            let mut reset = git_base_cmd(false);
+            reset.args(["-C", &loc_str, "reset", "--hard", "FETCH_HEAD"]);
+            run_with_timeout(reset, repo.name.as_str(), 60)?;
+        } else {
+            return Err(merge_err);
+        }
+    }
+
+    Ok(())
+}
+
+fn is_transient_git_http_err(err: &FetchError) -> bool {
+    let msg = err.to_string();
+    msg.contains("RPC")
+        || msg.contains("curl 28")
+        || msg.contains("curl 18")
+        || msg.contains("curl 56")
+        || msg.contains("HTTP/2")
+        || msg.contains("HTTP2")
+        || msg.contains("early EOF")
+        || msg.contains("包头")
 }
 
 /// Spawns a subprocess with anonymous temporary files for stdout/stderr (completely immune

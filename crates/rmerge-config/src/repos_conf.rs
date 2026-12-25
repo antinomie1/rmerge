@@ -13,6 +13,7 @@ pub struct RepoConfig {
     pub location: PathBuf,
     pub sync_type: Option<CompactString>,
     pub sync_uri: Option<String>,
+    pub sync_depth: Option<u32>,
     pub priority: i32,
     pub auto_sync: bool,
     pub masters: Vec<CompactString>,
@@ -167,6 +168,7 @@ impl ReposConfig {
             let mut location: Option<PathBuf> = None;
             let mut sync_type = None;
             let mut sync_uri = None;
+            let mut sync_depth = None;
             let mut priority = if section == main_repo.as_str() {
                 -1000
             } else {
@@ -180,6 +182,7 @@ impl ReposConfig {
                     "location" => location = Some(PathBuf::from(v)),
                     "sync-type" => sync_type = Some(CompactString::new(v)),
                     "sync-uri" => sync_uri = Some(v),
+                    "sync-depth" => sync_depth = v.parse::<u32>().ok(),
                     "priority" => {
                         if let Ok(p) = v.parse::<i32>() {
                             priority = p;
@@ -202,6 +205,7 @@ impl ReposConfig {
                         location: loc,
                         sync_type,
                         sync_uri,
+                        sync_depth,
                         priority,
                         auto_sync,
                         masters,
@@ -221,6 +225,7 @@ impl ReposConfig {
                         location: fallback,
                         sync_type: Some(CompactString::const_new("rsync")),
                         sync_uri: Some("rsync://rsync.gentoo.org/gentoo-portage".to_owned()),
+                        sync_depth: None,
                         priority: -1000,
                         auto_sync: true,
                         masters: Vec::new(),
