@@ -282,6 +282,7 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
                 repo.as_deref(),
                 cli.fetch_jobs,
                 cli.sync_timeout,
+                cli.quiet,
                 t,
             ),
             Commands::Cache => run_cache_rebuild(&config, t),
@@ -304,7 +305,14 @@ fn run_cli(cli: &Cli, t: Text) -> Result<ExitCode, String> {
     }
 
     if cli.sync {
-        return run_sync(&config, None, cli.fetch_jobs, cli.sync_timeout, t);
+        return run_sync(
+            &config,
+            None,
+            cli.fetch_jobs,
+            cli.sync_timeout,
+            cli.quiet,
+            t,
+        );
     }
     if cli.sync_binhosts {
         let dl_opts = DownloadOptions {
@@ -519,21 +527,37 @@ fn run_sync(
     only: Option<&str>,
     concurrency: usize,
     timeout_secs: u64,
+    quiet: bool,
     t: Text,
 ) -> Result<ExitCode, String> {
+    if !quiet {
+        ui::print_section(t.pick(
+            "Syncing ebuild repositories (repos.conf)",
+            "同步软件源仓库 (repos.conf)",
+        ));
+    }
     let sync_opts = SyncOptions {
         concurrency: concurrency.max(1),
         timeout_secs,
+        quiet,
     };
     let synced = sync_repositories(config, only, &sync_opts).map_err(|e| e.to_string())?;
     if only.is_none() && !config.binrepos.is_empty() {
+        if !quiet {
+            ui::print_section(t.pick(
+                "Syncing binhost indexes (binrepos.conf)",
+                "同步二进制源索引 (binrepos.conf)",
+            ));
+        }
         let dl_opts = DownloadOptions {
             concurrent_files: concurrency.max(1),
-            show_progress: true,
+            show_progress: !quiet,
             ..DownloadOptions::default()
         };
         let bin_reports = sync_binhost_indexes(config, &dl_opts, false);
-        print_binhost_sync_reports(&bin_reports);
+        if !quiet {
+            print_binhost_sync_reports(&bin_reports);
+        }
     }
     let t0 = Instant::now();
     let idx = RepoIndex::rebuild(config).map_err(|e| e.to_string())?;
@@ -543,7 +567,7 @@ fn run_sync(
         .collect::<Vec<_>>()
         .join(", ");
     println!(
-        "{}: {} ({} ebuilds, {:.1}ms)",
+        "\n{}: {} ({} ebuilds, {:.1}ms)",
         t.sync_done(),
         summary,
         idx.len(),

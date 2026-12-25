@@ -2,6 +2,7 @@ use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use owo_colors::{OwoColorize, Stream, Style};
 use rayon::prelude::*;
 use rmerge_config::{PortageConfig, RepoConfig};
 
@@ -14,6 +15,8 @@ pub struct SyncOptions {
     pub concurrency: usize,
     /// Hard wall-clock timeout per repository subprocess (prevents infinite hangs).
     pub timeout_secs: u64,
+    /// Suppress per-repository live status lines.
+    pub quiet: bool,
 }
 
 impl Default for SyncOptions {
@@ -21,6 +24,7 @@ impl Default for SyncOptions {
         Self {
             concurrency: 4,
             timeout_secs: 300,
+            quiet: false,
         }
     }
 }
@@ -29,6 +33,10 @@ impl Default for SyncOptions {
 #[derive(Debug, Clone)]
 pub struct SyncReport {
     pub repo: String,
+    pub sync_type: String,
+    pub uri: String,
+    pub old_rev: Option<String>,
+    pub new_rev: Option<String>,
     pub elapsed_ms: f64,
 }
 
@@ -65,15 +73,77 @@ pub fn sync_repositories(
         targets
             .par_iter()
             .map(|repo| {
+                let sync_type = repo.sync_type.as_deref().unwrap_or("none").to_owned();
+                let uri = repo.sync_uri.as_deref().unwrap_or("").to_owned();
+                let old_rev = if sync_type == "git" {
+                    git_head_short(&repo.location)
+                } else {
+                    None
+                };
+                if !opts.quiet && !uri.is_empty() {
+                    eprintln!(
+                        "  {} [{sync_type}] {} <- {uri}",
+                        "->".if_supports_color(Stream::Stderr, |s| {
+                            s.style(Style::new().cyan().bold())
+                        }),
+                        repo.name
+                    );
+                }
                 let t0 = Instant::now();
                 sync_one_repo(repo, opts.timeout_secs)?;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let new_rev = if sync_type == "git" {
+                    git_head_short(&repo.location)
+                } else {
+                    None
+                };
+                if !opts.quiet && !uri.is_empty() {
+                    let rev_note = match (&old_rev, &new_rev) {
+                        (Some(o), Some(n)) if o != n => format!("{o} -> {n}, "),
+                        (Some(_), Some(n)) => format!("up to date @ {n}, "),
+                        (None, Some(n)) => format!("cloned @ {n}, "),
+                        _ => String::new(),
+                    };
+                    eprintln!(
+                        "  {} {} ({rev_note}{:.1}s)",
+                        "ok".if_supports_color(Stream::Stderr, |s| {
+                            s.style(Style::new().green().bold())
+                        }),
+                        repo.name,
+                        elapsed_ms / 1000.0
+                    );
+                }
                 Ok(SyncReport {
                     repo: repo.name.to_string(),
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    sync_type,
+                    uri,
+                    old_rev,
+                    new_rev,
+                    elapsed_ms,
                 })
             })
             .collect()
     })
+}
+
+fn git_head_short(location: &std::path::Path) -> Option<String> {
+    if !location.join(".git").exists() {
+        return None;
+    }
+    Command::new("git")
+        .args([
+            "-C",
+            &location.to_string_lossy(),
+            "rev-parse",
+            "--short",
+            "HEAD",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 fn sync_one_repo(repo: &RepoConfig, timeout_secs: u64) -> Result<(), FetchError> {
